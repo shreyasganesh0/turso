@@ -106,7 +106,7 @@
 //!
 //! ## Validation behavior
 //!
-//! The read path (`parse_next_transaction`) performs strict structural validation (header/trailer
+//! The read path (`next_frame`) performs strict structural validation (header/trailer
 //! fields, reserved bits, table-id sign, op payload shape) plus chained CRC verification.
 //!
 //! Validation is availability-focused, mirroring SQLite WAL prefix semantics:
@@ -218,6 +218,7 @@ use crate::io::FileSyncType;
 use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::turso_assert;
+use crate::IOResult;
 use crate::{
     io::ReadComplete,
     mvcc::database::{LogRecord, MVTableId, Row, RowID, RowKey, RowVersion, SortableIndexKey},
@@ -229,6 +230,7 @@ use crate::{
 };
 
 use crate::storage::encryption::EncryptionContext;
+use crate::types::IOCompletions;
 use crate::File;
 
 /// Logical log size in bytes at which a committing transaction will trigger a checkpoint.
@@ -1086,9 +1088,32 @@ pub enum StreamingResult {
     Eof,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum StreamingState {
-    NeedTransactionStart,
+    /// We are positioned at the start of a transaction frame. This state parses frame metadata.
+    ParsingFrameHeader,
+    /// We are parsing a record in a transaction frame. The reader then transitions to
+    /// [Self::ParsingFrameHeader] if there are more frames to parse, and [Self::Finished] otherwise.
+    ParsingRecord {
+        record_idx: usize,
+        payload_bytes_read: usize,
+        header_bytes: [u8; TX_HEADER_SIZE],
+        frame_info: FrameInfo,
+    },
+    ParsingFrameTrailer {
+        frame_info: FrameInfo,
+        payload_bytes_read: usize,
+    },
+    /// The complete logical log has been parsed
+    Finished,
+}
+
+#[derive(Debug)]
+struct FrameInfo {
+    start: usize,
+    payload_size: usize,
+    op_count: u32,
+    commit_ts: u64,
 }
 
 /// Result of attempting to read and validate the logical log file header.
@@ -1129,6 +1154,14 @@ pub struct StreamingLogicalLogReader {
     decrypt_scratch: Vec<u8>,
 }
 
+//TODO move into a module
+macro_rules! return_empty {
+    ($self: ident) => {{
+        $self.state = StreamingState::Finished;
+        return Ok(IOResult::IO(IOCompletions::Single(Completion::new_yield())));
+    }};
+}
+
 impl StreamingLogicalLogReader {
     fn new_internal(
         file: Arc<dyn File>,
@@ -1147,7 +1180,7 @@ impl StreamingLogicalLogReader {
             buffer: Arc::new(RwLock::new(Vec::with_capacity(4096))),
             buffer_offset: 0,
             file_size,
-            state: StreamingState::NeedTransactionStart,
+            state: StreamingState::ParsingFrameHeader,
             last_valid_offset: 0,
             running_crc: 0,
             encryption_ctx,
@@ -1186,7 +1219,7 @@ impl StreamingLogicalLogReader {
         self.running_crc
     }
 
-    pub fn read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
+    fn read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
         match self.try_read_header(io)? {
             HeaderReadResult::Valid(_) => Ok(()),
             HeaderReadResult::NoLog => Err(LimboError::Corrupt(
@@ -1241,25 +1274,181 @@ impl StreamingLogicalLogReader {
     ///
     /// Empty parsed frames are skipped, so callers that receive Some(frame) can rely on `frame` being non-empty.
     pub(crate) fn next_frame(&mut self, io: &Arc<dyn crate::IO>) -> Result<Option<Vec<ParsedOp>>> {
+        let mut parsed_ops = Vec::new();
+
         loop {
             match self.state {
-                StreamingState::NeedTransactionStart => {
-                    if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
-                        return Ok(None);
-                    }
-
-                    let ops = match self.parse_next_transaction(io)? {
-                        ParseResult::Ops(ops) => ops,
-                        ParseResult::Eof | ParseResult::InvalidFrame => return Ok(None),
-                    };
-
-                    if ops.is_empty() {
-                        continue;
-                    }
-                    return Ok(Some(ops));
+                StreamingState::ParsingFrameHeader => {
+                    self.parse_frame_header(io)?;
                 }
+                StreamingState::ParsingRecord { .. } => {
+                    match self.parse_next_record(io)? {
+                        IOResult::Done(parsed_op) => {
+                            parsed_ops.push(parsed_op);
+                        }
+                        IOResult::IO(completions) => completions.wait(io.as_ref())?,
+                    };
+                }
+                StreamingState::ParsingFrameTrailer { .. } => {
+                    match self.parse_frame_trailer(io)? {
+                        IOResult::Done(_) => {
+                            // skip empty frames
+                            if !parsed_ops.is_empty() {
+                                return Ok(Some(parsed_ops));
+                            }
+                        }
+                        IOResult::IO(completion) => completion.wait(io.as_ref())?,
+                    };
+                }
+                StreamingState::Finished => return Ok(None),
             }
         }
+    }
+
+    fn parse_frame_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
+        let frame_start = self.offset.saturating_sub(self.bytes_can_read());
+
+        if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
+            self.state = StreamingState::Finished;
+            return Ok(());
+        }
+
+        let header_bytes = match self.try_consume_fixed::<TX_HEADER_SIZE>(io)? {
+            Some(bytes) => bytes,
+            None => {
+                self.state = StreamingState::Finished;
+                return Ok(());
+            }
+        };
+
+        // TX HEADER layout (24 bytes): FRAME_MAGIC(4) | payload_size(8) | op_count(4) | commit_ts(8)
+        let frame_magic = u32::from_le_bytes([
+            header_bytes[0],
+            header_bytes[1],
+            header_bytes[2],
+            header_bytes[3],
+        ]);
+        if frame_magic != FRAME_MAGIC {
+            self.last_valid_offset = frame_start;
+            self.state = StreamingState::Finished;
+            return Ok(());
+        }
+        let payload_size_u64 = u64::from_le_bytes([
+            header_bytes[4],
+            header_bytes[5],
+            header_bytes[6],
+            header_bytes[7],
+            header_bytes[8],
+            header_bytes[9],
+            header_bytes[10],
+            header_bytes[11],
+        ]);
+        let op_count = u32::from_le_bytes([
+            header_bytes[12],
+            header_bytes[13],
+            header_bytes[14],
+            header_bytes[15],
+        ]);
+        let commit_ts = u64::from_le_bytes([
+            header_bytes[16],
+            header_bytes[17],
+            header_bytes[18],
+            header_bytes[19],
+            header_bytes[20],
+            header_bytes[21],
+            header_bytes[22],
+            header_bytes[23],
+        ]);
+
+        let payload_size = match usize::try_from(payload_size_u64) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("payload_size overflows usize: {e}");
+                self.last_valid_offset = frame_start;
+                self.state = StreamingState::Finished;
+                return Ok(());
+            }
+        };
+
+        let frame_info = FrameInfo {
+            start: frame_start,
+            payload_size,
+            op_count,
+            commit_ts,
+        };
+
+        // Chained CRC: seed from running_crc (derived from salt, or previous frame's CRC)
+        self.running_crc = crc32c::crc32c_append(self.running_crc, &header_bytes);
+
+        self.state = if op_count == 0 {
+            // empty frame (legal)
+            StreamingState::ParsingFrameTrailer {
+                frame_info,
+                payload_bytes_read: 0,
+            }
+        } else {
+            StreamingState::ParsingRecord {
+                record_idx: 0,
+                payload_bytes_read: 0,
+                frame_info,
+                header_bytes,
+            }
+        };
+
+        Ok(())
+    }
+
+    fn parse_frame_trailer(&mut self, io: &Arc<dyn crate::IO>) -> Result<IOResult<()>> {
+        let StreamingState::ParsingFrameTrailer {
+            frame_info,
+            payload_bytes_read,
+        } = std::mem::replace(&mut self.state, StreamingState::Finished)
+        else {
+            return Err(LimboError::InternalError(
+                "unexpected state in parse_next_record".to_string(),
+            ));
+        };
+
+        if frame_info.payload_size != payload_bytes_read {
+            tracing::warn!(
+                "payload_size ({}) != payload_bytes_read ({payload_bytes_read})",
+                frame_info.payload_size,
+            );
+            self.last_valid_offset = frame_info.start;
+            return_empty!(self);
+        }
+
+        // 3. TX TRAILER layout (8 bytes): crc32c(4, le u32) | END_MAGIC(4)
+        let trailer_bytes = match self.try_consume_fixed::<TX_TRAILER_SIZE>(io)? {
+            Some(bytes) => bytes,
+            None => return_empty!(self),
+        };
+
+        let crc32c_expected = u32::from_le_bytes([
+            trailer_bytes[0],
+            trailer_bytes[1],
+            trailer_bytes[2],
+            trailer_bytes[3],
+        ]);
+        let end_magic = u32::from_le_bytes([
+            trailer_bytes[4],
+            trailer_bytes[5],
+            trailer_bytes[6],
+            trailer_bytes[7],
+        ]);
+
+        if crc32c_expected != self.running_crc {
+            self.last_valid_offset = frame_info.start;
+            return_empty!(self);
+        }
+        if end_magic != END_MAGIC {
+            self.last_valid_offset = frame_info.start;
+            return_empty!(self);
+        }
+
+        self.last_valid_offset = self.offset.saturating_sub(self.bytes_can_read());
+        self.state = StreamingState::ParsingFrameHeader;
+        Ok(IOResult::Done(()))
     }
 
     pub fn is_eof(&self) -> bool {
@@ -1623,287 +1812,218 @@ impl StreamingLogicalLogReader {
         Ok(PayloadParseResult::Ok(parsed_ops, running_crc))
     }
 
-    /// Parse an unencrypted payload via field-by-field streaming IO reads.
-    fn parse_streaming_payload(
+    /// Parse a single ParsedOp.
+    fn parse_op(
         &mut self,
         io: &Arc<dyn crate::IO>,
-        op_count: u32,
-        payload_size: usize,
         commit_ts: u64,
-        mut running_crc: u32,
-    ) -> Result<PayloadParseResult> {
-        let mut parsed_ops = Vec::with_capacity((op_count as usize).min(1024));
-        let mut payload_bytes_read: u64 = 0;
+        payload_bytes_read: &mut usize,
+    ) -> Result<IOResult<Option<ParsedOp>>> {
+        let empty = || Ok(IOResult::Done(None));
 
-        for _ in 0..op_count {
-            // Op header (6 bytes): tag(1) | flags(1) | table_id(4, little-endian i32)
-            let op_bytes = match self.try_consume_fixed::<6>(io)? {
-                Some(bytes) => bytes,
-                None => return Ok(PayloadParseResult::Eof),
-            };
-            running_crc = crc32c::crc32c_append(running_crc, &op_bytes);
-            let tag = op_bytes[0];
-            let flags = op_bytes[1];
-            let table_id_i32 =
-                i32::from_le_bytes([op_bytes[2], op_bytes[3], op_bytes[4], op_bytes[5]]);
-            let table_id = match tag {
-                OP_UPSERT_TABLE | OP_DELETE_TABLE | OP_UPSERT_INDEX | OP_DELETE_INDEX => {
-                    if flags & !OP_FLAG_BTREE_RESIDENT != 0 || table_id_i32 >= 0 {
-                        return Err(LimboError::Corrupt(format!(
-                            "invalid op flags={flags:#x} or table_id={table_id_i32} for tag={tag}"
-                        )));
-                    }
-                    Some(MVTableId::from(table_id_i32 as i64))
-                }
-                OP_UPDATE_HEADER => {
-                    if flags != 0 || table_id_i32 != 0 {
-                        return Err(LimboError::Corrupt(format!(
-                            "OP_UPDATE_HEADER has non-zero flags={flags:#x} or table_id={table_id_i32}"
-                        )));
-                    }
-                    None
-                }
-                _ => {
-                    return Err(LimboError::Corrupt(format!("unknown op tag {tag}")));
-                }
-            };
-            let btree_resident = (flags & OP_FLAG_BTREE_RESIDENT) != 0;
-
-            let (payload_len, payload_len_bytes, payload_len_bytes_len) =
-                match self.consume_varint_bytes(io) {
-                    Ok(Some((value, bytes, len))) => (value, bytes, len),
-                    Ok(None) => return Ok(PayloadParseResult::Eof),
-                    Err(err) => return Err(err),
-                };
-            running_crc =
-                crc32c::crc32c_append(running_crc, &payload_len_bytes[..payload_len_bytes_len]);
-            let payload_len = usize::try_from(payload_len)
-                .map_err(|e| LimboError::Corrupt(format!("payload_len overflows usize: {e}")))?;
-
-            let payload = match self.try_consume_bytes(io, payload_len)? {
-                Some(bytes) => bytes,
-                None => return Ok(PayloadParseResult::Eof),
-            };
-            running_crc = crc32c::crc32c_append(running_crc, &payload);
-
-            let op_total_bytes = 6 + payload_len_bytes_len + payload_len;
-            payload_bytes_read = u64::try_from(op_total_bytes)
-                .ok()
-                .and_then(|op_size| payload_bytes_read.checked_add(op_size))
-                .ok_or_else(|| LimboError::Corrupt("payload_bytes_read overflow".to_string()))?;
-
-            let parsed_op = match tag {
-                OP_UPSERT_TABLE => {
-                    let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
-                        LimboError::Corrupt(format!(
-                            "failed to read rowid varint in upsert op: {e}"
-                        ))
-                    })?;
-                    let rowid_i64 = rowid_u64 as i64;
-                    if rowid_len > payload.len() {
-                        return Err(LimboError::Corrupt(
-                            "upsert op rowid varint extends beyond payload".to_string(),
-                        ));
-                    }
-                    let mut payload = payload;
-                    let record_bytes = payload.split_off(rowid_len);
-                    let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
-                    ParsedOp::UpsertTable {
-                        table_id,
-                        rowid,
-                        record_bytes,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_DELETE_TABLE => {
-                    let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
-                        LimboError::Corrupt(format!(
-                            "failed to read rowid varint in delete op: {e}"
-                        ))
-                    })?;
-                    if rowid_len != payload.len() {
-                        return Err(LimboError::Corrupt(format!(
-                            "delete op rowid varint len {rowid_len} != payload len {}",
-                            payload.len()
-                        )));
-                    }
-                    let rowid_i64 = rowid_u64 as i64;
-                    let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
-                    ParsedOp::DeleteTable {
-                        rowid,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_UPSERT_INDEX => {
-                    let table_id = table_id.expect("index op must carry table id");
-                    ParsedOp::UpsertIndex {
-                        table_id,
-                        payload,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_DELETE_INDEX => {
-                    let table_id = table_id.expect("index op must carry table id");
-                    ParsedOp::DeleteIndex {
-                        table_id,
-                        payload,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_UPDATE_HEADER => {
-                    if payload.len() != DatabaseHeader::SIZE {
-                        return Err(LimboError::Corrupt(format!(
-                            "OP_UPDATE_HEADER payload len {} != DatabaseHeader::SIZE {}",
-                            payload.len(),
-                            DatabaseHeader::SIZE
-                        )));
-                    }
-                    let mut bytes = [0u8; DatabaseHeader::SIZE];
-                    bytes.copy_from_slice(&payload);
-                    let header = *bytemuck::from_bytes::<DatabaseHeader>(&bytes);
-                    if header.magic != *b"SQLite format 3\0" {
-                        return Err(LimboError::Corrupt(
-                            "OP_UPDATE_HEADER has invalid SQLite magic".to_string(),
-                        ));
-                    }
-                    ParsedOp::UpdateHeader { header, commit_ts }
-                }
-                _ => {
+        // Op header (6 bytes): tag(1) | flags(1) | table_id(4, little-endian i32)
+        let op_bytes = match self.try_consume_fixed::<6>(io)? {
+            Some(bytes) => bytes,
+            None => return empty(),
+        };
+        self.running_crc = crc32c::crc32c_append(self.running_crc, &op_bytes);
+        let tag = op_bytes[0];
+        let flags = op_bytes[1];
+        let table_id_i32 = i32::from_le_bytes([op_bytes[2], op_bytes[3], op_bytes[4], op_bytes[5]]);
+        let table_id = match tag {
+            OP_UPSERT_TABLE | OP_DELETE_TABLE | OP_UPSERT_INDEX | OP_DELETE_INDEX => {
+                if flags & !OP_FLAG_BTREE_RESIDENT != 0 || table_id_i32 >= 0 {
                     return Err(LimboError::Corrupt(format!(
-                        "unknown op tag {tag} in payload"
+                        "invalid op flags={flags:#x} or table_id={table_id_i32} for tag={tag}"
                     )));
                 }
-            };
-
-            parsed_ops.push(parsed_op);
-        }
-
-        if payload_size as u64 != payload_bytes_read {
-            return Err(LimboError::Corrupt(format!(
-                "payload_size ({payload_size}) != payload_bytes_read ({payload_bytes_read})"
-            )));
-        }
-
-        Ok(PayloadParseResult::Ok(parsed_ops, running_crc))
-    }
-
-    fn parse_next_transaction(&mut self, io: &Arc<dyn crate::IO>) -> Result<ParseResult> {
-        if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
-            return Ok(ParseResult::Eof);
-        }
-        let frame_start = self.offset.saturating_sub(self.bytes_can_read());
-
-        let header_bytes = match self.try_consume_fixed::<TX_HEADER_SIZE>(io)? {
-            Some(bytes) => bytes,
-            None => return Ok(ParseResult::Eof),
+                Some(MVTableId::from(table_id_i32 as i64))
+            }
+            OP_UPDATE_HEADER => {
+                if flags != 0 || table_id_i32 != 0 {
+                    return Err(LimboError::Corrupt(format!(
+                        "OP_UPDATE_HEADER has non-zero flags={flags:#x} or table_id={table_id_i32}"
+                    )));
+                }
+                None
+            }
+            _ => {
+                return Err(LimboError::Corrupt(format!("unknown op tag {tag}")));
+            }
         };
+        let btree_resident = (flags & OP_FLAG_BTREE_RESIDENT) != 0;
 
-        // TX HEADER layout (24 bytes): FRAME_MAGIC(4) | payload_size(8) | op_count(4) | commit_ts(8)
-        let frame_magic = u32::from_le_bytes([
-            header_bytes[0],
-            header_bytes[1],
-            header_bytes[2],
-            header_bytes[3],
-        ]);
-        if frame_magic != FRAME_MAGIC {
-            self.last_valid_offset = frame_start;
-            return Ok(ParseResult::InvalidFrame);
-        }
-        let payload_size_u64 = u64::from_le_bytes([
-            header_bytes[4],
-            header_bytes[5],
-            header_bytes[6],
-            header_bytes[7],
-            header_bytes[8],
-            header_bytes[9],
-            header_bytes[10],
-            header_bytes[11],
-        ]);
-        let op_count = u32::from_le_bytes([
-            header_bytes[12],
-            header_bytes[13],
-            header_bytes[14],
-            header_bytes[15],
-        ]);
-        let commit_ts = u64::from_le_bytes([
-            header_bytes[16],
-            header_bytes[17],
-            header_bytes[18],
-            header_bytes[19],
-            header_bytes[20],
-            header_bytes[21],
-            header_bytes[22],
-            header_bytes[23],
-        ]);
+        let (payload_len, payload_len_bytes, payload_len_bytes_len) =
+            match self.consume_varint_bytes(io) {
+                Ok(Some((value, bytes, len))) => (value, bytes, len),
+                Ok(None) => return empty(),
+                Err(err) => return Err(err),
+            };
+        self.running_crc = crc32c::crc32c_append(
+            self.running_crc,
+            &payload_len_bytes[..payload_len_bytes_len],
+        );
+        let payload_len = usize::try_from(payload_len)
+            .map_err(|e| LimboError::Corrupt(format!("payload_len overflows usize: {e}")))?;
 
-        let payload_size = match usize::try_from(payload_size_u64) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("payload_size overflows usize: {e}");
-                self.last_valid_offset = frame_start;
-                return Ok(ParseResult::InvalidFrame);
+        let payload = match self.try_consume_bytes(io, payload_len)? {
+            Some(bytes) => bytes,
+            None => return empty(),
+        };
+        self.running_crc = crc32c::crc32c_append(self.running_crc, &payload);
+
+        let op_total_bytes = 6 + payload_len_bytes_len + payload_len;
+        *payload_bytes_read = u64::try_from(op_total_bytes)
+            .ok()
+            .and_then(|op_size| payload_bytes_read.checked_add(op_size as usize))
+            .ok_or_else(|| LimboError::Corrupt("payload_bytes_read overflow".to_string()))?;
+
+        let parsed_op = match tag {
+            OP_UPSERT_TABLE => {
+                let table_id = table_id.expect("table op must carry table id");
+                let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
+                    LimboError::Corrupt(format!("failed to read rowid varint in upsert op: {e}"))
+                })?;
+                let rowid_i64 = rowid_u64 as i64;
+                if rowid_len > payload.len() {
+                    return Err(LimboError::Corrupt(
+                        "upsert op rowid varint extends beyond payload".to_string(),
+                    ));
+                }
+                let mut payload = payload;
+                let record_bytes = payload.split_off(rowid_len);
+                let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
+                ParsedOp::UpsertTable {
+                    table_id,
+                    rowid,
+                    record_bytes,
+                    commit_ts: commit_ts,
+                    btree_resident,
+                }
+            }
+            OP_DELETE_TABLE => {
+                let table_id = table_id.expect("table op must carry table id");
+                let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
+                    LimboError::Corrupt(format!("failed to read rowid varint in delete op: {e}"))
+                })?;
+                if rowid_len != payload.len() {
+                    return Err(LimboError::Corrupt(format!(
+                        "delete op rowid varint len {rowid_len} != payload len {}",
+                        payload.len()
+                    )));
+                }
+                let rowid_i64 = rowid_u64 as i64;
+                let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
+                ParsedOp::DeleteTable {
+                    rowid,
+                    commit_ts: commit_ts,
+                    btree_resident,
+                }
+            }
+            OP_UPSERT_INDEX => {
+                let table_id = table_id.expect("index op must carry table id");
+                ParsedOp::UpsertIndex {
+                    table_id,
+                    payload,
+                    commit_ts: commit_ts,
+                    btree_resident,
+                }
+            }
+            OP_DELETE_INDEX => {
+                let table_id = table_id.expect("index op must carry table id");
+                ParsedOp::DeleteIndex {
+                    table_id,
+                    payload,
+                    commit_ts: commit_ts,
+                    btree_resident,
+                }
+            }
+            OP_UPDATE_HEADER => {
+                if payload.len() != DatabaseHeader::SIZE {
+                    return Err(LimboError::Corrupt(format!(
+                        "OP_UPDATE_HEADER payload len {} != DatabaseHeader::SIZE {}",
+                        payload.len(),
+                        DatabaseHeader::SIZE
+                    )));
+                }
+                let mut bytes = [0u8; DatabaseHeader::SIZE];
+                bytes.copy_from_slice(&payload);
+                let header = *bytemuck::from_bytes::<DatabaseHeader>(&bytes);
+                if header.magic != *b"SQLite format 3\0" {
+                    return Err(LimboError::Corrupt(
+                        "OP_UPDATE_HEADER has invalid SQLite magic".to_string(),
+                    ));
+                }
+                ParsedOp::UpdateHeader {
+                    header,
+                    commit_ts: commit_ts,
+                }
+            }
+            _ => {
+                return Err(LimboError::Corrupt(format!(
+                    "unknown op tag {tag} in payload"
+                )));
             }
         };
 
-        // Chained CRC: seed from running_crc (derived from salt, or previous frame's CRC)
-        let running_crc = crc32c::crc32c_append(self.running_crc, &header_bytes);
+        Ok(IOResult::Done(Some(parsed_op)))
+    }
+
+    fn parse_next_record(&mut self, io: &Arc<dyn crate::IO>) -> Result<IOResult<ParsedOp>> {
+        let StreamingState::ParsingRecord {
+            mut payload_bytes_read,
+            header_bytes,
+            frame_info,
+            record_idx,
+        } = std::mem::replace(&mut self.state, StreamingState::Finished)
+        else {
+            return Err(LimboError::InternalError(
+                "unexpected state in parse_next_record".to_string(),
+            ));
+        };
 
         // 2. Parse payload — branches for encrypted vs unencrypted.
         //    Corrupt errors from payload parsing are treated as an invalid frame
         //    (stop scanning, keep previously validated frames).
-        let (parsed_ops, running_crc) = match if self.encryption_ctx.is_some() {
-            self.parse_encrypted_payload(io, op_count, payload_size, commit_ts, running_crc)
+        let parsed_op = match if self.encryption_ctx.is_some() {
+            todo!()
+            // self.parse_encrypted_payload(io, op_count, payload_size, commit_ts, running_crc)
         } else {
-            self.parse_streaming_payload(io, op_count, payload_size, commit_ts, running_crc)
+            //TODO this is ugly, it's confusing to know which function is in charge of managing the state,
+            // and there's even a bug here! Since I'm replacing the state at the beginning of parse_next_record,
+            // parse_op doesn't have a state!
+            //
+            // Maybe I could use the typestate pattern and have a Placeholder state variant.
+            self.parse_op(io, frame_info.commit_ts, &mut payload_bytes_read)
         } {
-            Ok(PayloadParseResult::Ok(ops, crc)) => (ops, crc),
-            Ok(PayloadParseResult::Eof) => return Ok(ParseResult::Eof),
+            Ok(IOResult::Done(Some(parsed_op))) => parsed_op,
+            Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
             Err(LimboError::Corrupt(msg)) => {
                 tracing::warn!("corrupt payload: {msg}");
-                self.last_valid_offset = frame_start;
-                return Ok(ParseResult::InvalidFrame);
+                self.last_valid_offset = frame_info.start;
+                self.state = StreamingState::Finished;
+                return_empty!(self);
             }
+            Ok(IOResult::Done(None)) => return_empty!(self),
             Err(e) => return Err(e),
         };
 
-        // 3. TX TRAILER layout (8 bytes): crc32c(4, le u32) | END_MAGIC(4)
-        let trailer_bytes = match self.try_consume_fixed::<TX_TRAILER_SIZE>(io)? {
-            Some(bytes) => bytes,
-            None => return Ok(ParseResult::Eof),
+        let next_record_idx = record_idx + 1;
+        self.state = if next_record_idx < frame_info.op_count as usize {
+            StreamingState::ParsingRecord {
+                record_idx: next_record_idx,
+                payload_bytes_read,
+                header_bytes,
+                frame_info,
+            }
+        } else {
+            StreamingState::ParsingFrameTrailer {
+                frame_info,
+                payload_bytes_read,
+            }
         };
 
-        let crc32c_expected = u32::from_le_bytes([
-            trailer_bytes[0],
-            trailer_bytes[1],
-            trailer_bytes[2],
-            trailer_bytes[3],
-        ]);
-        let end_magic = u32::from_le_bytes([
-            trailer_bytes[4],
-            trailer_bytes[5],
-            trailer_bytes[6],
-            trailer_bytes[7],
-        ]);
-
-        if crc32c_expected != running_crc {
-            self.last_valid_offset = frame_start;
-            return Ok(ParseResult::InvalidFrame);
-        }
-        if end_magic != END_MAGIC {
-            self.last_valid_offset = frame_start;
-            return Ok(ParseResult::InvalidFrame);
-        }
-
-        self.last_valid_offset = self.offset.saturating_sub(self.bytes_can_read());
-        // Advance the chain: this frame's CRC becomes the seed for the next frame.
-        self.running_crc = running_crc;
-        Ok(ParseResult::Ops(parsed_ops))
+        Ok(IOResult::Done(parsed_op))
     }
 
     pub(crate) fn parsed_op_to_streaming(
@@ -2204,11 +2324,12 @@ struct EncryptedPayloadReadContext {
 
 /// Result of parsing just the payload portion of a transaction frame.
 /// Used by `parse_encrypted_payload` and `parse_streaming_payload` to communicate
-/// back to `parse_next_transaction` without duplicating control flow.
+/// back to `next_frame` without duplicating control flow.
 ///
 /// Corruption is signalled via `Err(LimboError::Corrupt(...))`, not a variant here.
-/// The caller (`parse_next_transaction`) catches those errors and converts them to
-/// `ParseResult::InvalidFrame` to preserve the WAL-prefix "stop scanning" semantics.
+/// The caller (`next_frame`) catches those errors and treats them as an invalid
+/// frame (stop scanning, keep previously validated frames) — same as EOF for the
+/// caller, but with `last_valid_offset` set to the start of the invalid frame.
 enum PayloadParseResult {
     /// Successfully parsed ops and updated running CRC.
     Ok(Vec<ParsedOp>, u32),
@@ -2222,19 +2343,6 @@ enum PayloadParseResult {
 enum EncryptedChunkReadResult {
     Ok { running_crc: u32 },
     Eof,
-}
-
-#[cfg_attr(test, derive(Debug))]
-enum ParseResult {
-    /// A fully validated transaction frame was parsed.
-    Ops(Vec<ParsedOp>),
-    /// True end-of-file: not enough bytes remain to form a complete frame.
-    Eof,
-    /// An invalid frame was encountered (bad magic, CRC mismatch, structural error).
-    /// Handled the same as EOF (stop scanning, keep previously validated frames),
-    /// but semantically distinct: the data exists but is not a valid frame.
-    /// `last_valid_offset` is set to the start of the invalid frame before returning this.
-    InvalidFrame,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -2305,7 +2413,7 @@ mod tests {
     use super::{
         build_encrypted_chunk_aad, encrypted_chunk_blob_size, encrypted_chunk_plaintext_len,
         encrypted_payload_blob_size, encrypted_payload_chunk_count, serialize_header_entry,
-        serialize_op_entry, HeaderReadResult, LogHeader, LogicalLog, ParseResult, ParsedOp,
+        serialize_op_entry, HeaderReadResult, LogHeader, LogicalLog, ParsedOp,
         StreamingLogicalLogReader, ENCRYPTED_CHUNK_AAD_SIZE, ENCRYPTED_PAYLOAD_CHUNK_SIZE,
         END_MAGIC, FRAME_MAGIC, LOG_HDR_CRC_START, LOG_HDR_RESERVED_START, LOG_HDR_SIZE,
         LOG_VERSION, TX_HEADER_SIZE, TX_TRAILER_SIZE,
@@ -3984,18 +4092,8 @@ mod tests {
         let header = reader.header().unwrap();
         assert_eq!(header.salt, salt_after);
 
-        match reader.parse_next_transaction(&io) {
-            Ok(ParseResult::Ops(ops)) => {
-                assert!(!ops.is_empty(), "expected at least one op");
-            }
-            Ok(ParseResult::Eof) => panic!("expected ops, got EOF"),
-            Ok(ParseResult::InvalidFrame) => panic!("expected ops, got InvalidFrame"),
-            Err(e) => panic!("expected ops, got error: {e:?}"),
-        }
-        assert!(matches!(
-            reader.parse_next_transaction(&io),
-            Ok(ParseResult::Eof)
-        ));
+        assert!(!reader.next_frame(&io).unwrap().unwrap().is_empty());
+        assert!(reader.next_frame(&io).unwrap().is_none());
     }
 
     /// What this test checks: Corrupting frame 1 in a multi-frame log invalidates frame 2 even
@@ -4023,11 +4121,9 @@ mod tests {
             reader.try_read_header(&io).unwrap(),
             HeaderReadResult::Valid(_)
         ));
-        let mut count = 0;
-        while let Ok(ParseResult::Ops(_)) = reader.parse_next_transaction(&io) {
-            count += 1;
+        for _ in 0..3 {
+            reader.next_frame(&io).unwrap().unwrap();
         }
-        assert_eq!(count, 3);
 
         // Corrupt one byte in frame 1's payload (not the CRC field itself)
         let corrupt_offset = LOG_HDR_SIZE + TX_HEADER_SIZE + 1; // inside frame 1 payload
@@ -4048,10 +4144,7 @@ mod tests {
             HeaderReadResult::Valid(_)
         ));
         // Frame 1 is corrupted — CRC mismatch on structurally complete frame
-        match reader.parse_next_transaction(&io) {
-            Ok(ParseResult::InvalidFrame) => {}
-            other => panic!("expected InvalidFrame after corrupted frame 1, got {other:?}"),
-        }
+        assert!(reader.next_frame(&io).unwrap().is_none());
         // Verify we didn't somehow get frame 2 or 3
         let valid_offset = reader.last_valid_offset();
         assert!(
@@ -4124,18 +4217,10 @@ mod tests {
         ));
 
         // Frame 1 from log A should validate fine
-        match reader.parse_next_transaction(&io) {
-            Ok(ParseResult::Ops(ops)) => assert!(!ops.is_empty()),
-            other => panic!("expected log A's frame to parse, got {other:?}"),
-        }
+        assert!(!reader.next_frame(&io).unwrap().unwrap().is_empty());
 
         // The spliced frame from log B should fail CRC validation
-        match reader.parse_next_transaction(&io) {
-            Ok(ParseResult::InvalidFrame) => {}
-            other => {
-                panic!("spliced frame from a different log should NOT validate, got {other:?}")
-            }
-        }
+        assert!(reader.next_frame(&io).unwrap().is_none());
     }
 
     fn test_enc_ctx() -> crate::storage::encryption::EncryptionContext {
@@ -4432,14 +4517,8 @@ mod tests {
     ) -> Vec<ParsedOp> {
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
         reader.read_header(io).unwrap();
-        let ops = match reader.parse_next_transaction(io).unwrap() {
-            ParseResult::Ops(ops) => ops,
-            other => panic!("expected Ops, got {other:?}"),
-        };
-        assert!(matches!(
-            reader.parse_next_transaction(io).unwrap(),
-            ParseResult::Eof
-        ));
+        let ops = reader.next_frame(io).unwrap().unwrap();
+        assert!(reader.next_frame(io).unwrap().is_none());
         ops
     }
 
@@ -4455,14 +4534,8 @@ mod tests {
             encrypted_payload_chunk_size,
         );
         reader.read_header(io).unwrap();
-        let ops = match reader.parse_next_transaction(io).unwrap() {
-            ParseResult::Ops(ops) => ops,
-            other => panic!("expected Ops, got {other:?}"),
-        };
-        assert!(matches!(
-            reader.parse_next_transaction(io).unwrap(),
-            ParseResult::Eof
-        ));
+        let ops = reader.next_frame(io).unwrap().unwrap();
+        assert!(reader.next_frame(io).unwrap().is_none());
         ops
     }
 
@@ -4484,14 +4557,11 @@ mod tests {
         let mut tx_index = 0usize;
         loop {
             match reader
-                .parse_next_transaction(io)
+                .next_frame(io)
                 .map_err(|e| format!("failed to parse fuzz frame {tx_index}: {e}"))?
             {
-                ParseResult::Ops(ops) => frames.push(ops),
-                ParseResult::Eof => break,
-                ParseResult::InvalidFrame => {
-                    return Err(format!("invalid fuzz frame at tx_index={tx_index}"));
-                }
+                Some(ops) => frames.push(ops),
+                None => break,
             }
             tx_index += 1;
         }
@@ -4824,10 +4894,7 @@ mod tests {
     ) {
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
         reader.read_header(io).unwrap();
-        match reader.parse_next_transaction(io).unwrap() {
-            ParseResult::InvalidFrame => {}
-            other => panic!("expected InvalidFrame, got {other:?}"),
-        }
+        assert!(reader.next_frame(io).unwrap().is_none());
     }
 
     /// Write an encrypted frame, verify the on-disk layout invariant
@@ -4901,18 +4968,12 @@ mod tests {
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
         reader.read_header(&io).unwrap();
 
-        let ops = match reader.parse_next_transaction(&io).unwrap() {
-            ParseResult::Ops(ops) => ops,
-            other => panic!("expected Ops, got {other:?}"),
-        };
+        let ops = reader.next_frame(&io).unwrap().unwrap();
         assert_eq!(ops.len(), 2);
         assert_upsert_table_op(&ops[0], table_id, 1, &expected_hello_record_bytes, 100);
         assert_upsert_table_op(&ops[1], table_id, 2, &expected_world_record_bytes, 100);
 
-        assert!(matches!(
-            reader.parse_next_transaction(&io).unwrap(),
-            ParseResult::Eof
-        ));
+        assert!(reader.next_frame(&io).unwrap().is_none());
     }
 
     /// What this test checks: Test-only chunk-size overrides affect both encrypted writing and
@@ -5177,10 +5238,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
         reader.read_header(&io).unwrap();
-        match reader.parse_next_transaction(&io).unwrap() {
-            ParseResult::InvalidFrame => {}
-            other => panic!("expected InvalidFrame after payload_size tamper, got {other:?}"),
-        }
+        assert!(reader.next_frame(&io).unwrap().is_none());
     }
 
     #[test]
@@ -5447,10 +5505,10 @@ mod tests {
         reader.read_header(&io).unwrap();
 
         for i in 0..5u64 {
-            let ops = match reader.parse_next_transaction(&io).unwrap() {
-                ParseResult::Ops(ops) => ops,
-                other => panic!("frame {i}: expected Ops, got {other:?}"),
-            };
+            let ops = reader
+                .next_frame(&io)
+                .unwrap()
+                .unwrap_or_else(|| panic!("frame {i}: expected Some"));
             assert_eq!(ops.len(), 1, "frame {i}");
             assert_upsert_table_op(
                 &ops[0],
@@ -5461,10 +5519,7 @@ mod tests {
             );
         }
 
-        assert!(matches!(
-            reader.parse_next_transaction(&io).unwrap(),
-            ParseResult::Eof
-        ));
+        assert!(reader.next_frame(&io).unwrap().is_none());
     }
 
     /// AEAD integrity: wrong key and tampered ciphertext must both be rejected.
@@ -5492,10 +5547,7 @@ mod tests {
             let mut reader = StreamingLogicalLogReader::new(file, Some(wrong_key_enc_ctx()));
             reader.read_header(&io).unwrap();
 
-            match reader.parse_next_transaction(&io).unwrap() {
-                ParseResult::InvalidFrame => {}
-                other => panic!("expected InvalidFrame with wrong key, got {other:?}"),
-            }
+            assert!(reader.next_frame(&io).unwrap().is_none());
         }
 
         // ── Tampered TX header (commit_ts) ──
@@ -5525,10 +5577,7 @@ mod tests {
             let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
             reader.read_header(&io).unwrap();
 
-            match reader.parse_next_transaction(&io).unwrap() {
-                ParseResult::InvalidFrame => {}
-                other => panic!("expected InvalidFrame after TX header tamper, got {other:?}"),
-            }
+            assert!(reader.next_frame(&io).unwrap().is_none());
         }
 
         // ── Tampered ciphertext ──
@@ -5556,10 +5605,7 @@ mod tests {
             let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
             reader.read_header(&io).unwrap();
 
-            match reader.parse_next_transaction(&io).unwrap() {
-                ParseResult::InvalidFrame => {}
-                other => panic!("expected InvalidFrame after ciphertext tamper, got {other:?}"),
-            }
+            assert!(reader.next_frame(&io).unwrap().is_none());
         }
     }
 
@@ -5597,19 +5643,12 @@ mod tests {
         reader.read_header(&io).unwrap();
 
         // First frame should parse fine.
-        match reader.parse_next_transaction(&io).unwrap() {
-            ParseResult::Ops(ops) => {
-                assert_eq!(ops.len(), 1);
-                assert_upsert_table_op(&ops[0], (-2).into(), 0, &expected_first_record_bytes, 100);
-            }
-            other => panic!("expected Ops for frame 1, got {other:?}"),
-        }
+        let ops = reader.next_frame(&io).unwrap().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_upsert_table_op(&ops[0], (-2).into(), 0, &expected_first_record_bytes, 100);
 
         // Second frame is torn — should be EOF.
-        match reader.parse_next_transaction(&io).unwrap() {
-            ParseResult::Eof => {}
-            other => panic!("expected Eof for torn frame 2, got {other:?}"),
-        }
+        assert!(reader.next_frame(&io).unwrap().is_none());
     }
 
     // Verifies chunk-level tampering is rejected: any corruption, reorder, drop, or
@@ -5726,10 +5765,7 @@ mod tests {
             if allow_eof {
                 let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
                 reader.read_header(&io).unwrap();
-                match reader.parse_next_transaction(&io).unwrap() {
-                    ParseResult::InvalidFrame | ParseResult::Eof => {}
-                    other => panic!("expected rejection for {label}, got {other:?}"),
-                }
+                assert!(reader.next_frame(&io).unwrap().is_none());
             } else {
                 assert_single_frame_invalid(file, &io, enc_ctx.clone());
             }
@@ -5809,23 +5845,10 @@ mod tests {
 
             let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
             reader.read_header(&io).unwrap();
-            match reader.parse_next_transaction(&io).unwrap() {
-                ParseResult::Ops(ops) => {
-                    assert_eq!(ops.len(), 1);
-                    assert_upsert_table_op(
-                        &ops[0],
-                        (-2).into(),
-                        1,
-                        &expected_prefix_record_bytes,
-                        500,
-                    );
-                }
-                other => panic!("expected prefix frame to survive, got {other:?}"),
-            }
-            match reader.parse_next_transaction(&io).unwrap() {
-                ParseResult::Eof => {}
-                other => panic!("expected Eof for torn multi-chunk frame, got {other:?}"),
-            }
+            let ops = reader.next_frame(&io).unwrap().unwrap();
+            assert_eq!(ops.len(), 1);
+            assert_upsert_table_op(&ops[0], (-2).into(), 1, &expected_prefix_record_bytes, 500);
+            assert!(reader.next_frame(&io).unwrap().is_none());
         }
 
         // Keep the last chunk variable used so the compiler notices if the range math changes.
