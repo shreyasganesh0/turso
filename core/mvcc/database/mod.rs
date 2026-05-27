@@ -25,7 +25,6 @@ use crate::types::IOResult;
 use crate::types::ImmutableRecord;
 use crate::types::IndexInfo;
 use crate::types::SeekResult;
-use crate::File;
 use crate::IOExt;
 use crate::LimboError;
 use crate::PageSize;
@@ -34,6 +33,7 @@ use crate::ValueRef;
 use crate::{
     contains_ignore_ascii_case, eq_ignore_ascii_case, match_ignore_ascii_case, Completion,
 };
+use crate::{return_if_io, File};
 use crate::{
     turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable, Numeric,
 };
@@ -5329,7 +5329,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
     /// On success, reseeds the MVCC clock to `max(persistent_tx_ts_max, max_replayed_commit_ts) + 1`
     /// and sets the log writer offset to `last_valid_offset` so torn-tail bytes are overwritten.
     /// Returns true if any frames were replayed, false otherwise.
-    pub fn maybe_recover_logical_log(&self, connection: Arc<Connection>) -> Result<bool> {
+    pub fn maybe_recover_logical_log(&self, connection: Arc<Connection>) -> Result<IOResult<bool>> {
         let pager = connection.pager.load().clone();
         let file = self.get_logical_log_file();
         let enc_ctx = self.storage.encryption_ctx();
@@ -5368,7 +5368,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
         self.clock.reset(persistent_tx_ts_max + 1);
 
         if header.is_none() || file.size()? <= LOG_HDR_SIZE as u64 {
-            return Ok(false);
+            return Ok(IOResult::Done(false));
         }
 
         let mut max_commit_ts_seen = persistent_tx_ts_max;
@@ -5539,7 +5539,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
             // bytes plus the index root page encoded as an MVCC table id. To turn
             // those bytes back into an index row, recovery needs IndexInfo from a
             // schema that is valid for this transaction frame.
-            let Some(frame) = reader.next_frame(&pager.io)? else {
+            let Some(frame) = return_if_io!(reader.next_frame(&pager.io)) else {
                 let recovered_offset = reader.last_valid_offset() as u64;
                 let recovered_running_crc = reader.running_crc();
                 self.storage.restore_logical_log_state_after_recovery(
@@ -6051,7 +6051,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
         self.clock.reset(max_commit_ts_seen + 1);
         self.last_committed_tx_ts
             .store(max_commit_ts_seen, Ordering::SeqCst);
-        Ok(true)
+        Ok(IOResult::Done(true))
     }
 
     pub fn set_checkpoint_threshold(&self, threshold: i64) {

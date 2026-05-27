@@ -217,7 +217,6 @@
 use crate::io::FileSyncType;
 use crate::sync::Arc;
 use crate::sync::RwLock;
-use crate::turso_assert;
 use crate::IOResult;
 use crate::{
     io::ReadComplete,
@@ -228,6 +227,7 @@ use crate::{
     types::IndexInfo,
     Buffer, Completion, CompletionError, LimboError, Result,
 };
+use crate::{return_if_io, turso_assert};
 
 use crate::storage::encryption::EncryptionContext;
 use crate::types::IOCompletions;
@@ -1320,7 +1320,10 @@ impl StreamingLogicalLogReader {
     /// Reads the next complete transaction frame.
     ///
     /// Empty parsed frames are skipped, so callers that receive Some(frame) can rely on `frame` being non-empty.
-    pub(crate) fn next_frame(&mut self, io: &Arc<dyn crate::IO>) -> Result<Option<Vec<ParsedOp>>> {
+    pub(crate) fn next_frame(
+        &mut self,
+        io: &Arc<dyn crate::IO>,
+    ) -> Result<IOResult<Option<Vec<ParsedOp>>>> {
         let mut parsed_ops = Vec::new();
 
         loop {
@@ -1337,17 +1340,12 @@ impl StreamingLogicalLogReader {
                     };
                 }
                 StreamingState::ParsingFrameTrailer { .. } => {
-                    match self.parse_frame_trailer(io)? {
-                        IOResult::Done(_) => {
-                            // skip empty frames
-                            if !parsed_ops.is_empty() {
-                                return Ok(Some(parsed_ops));
-                            }
-                        }
-                        IOResult::IO(completion) => completion.wait(io.as_ref())?,
-                    };
+                    return_if_io!(self.parse_frame_trailer(io));
+                    if !parsed_ops.is_empty() {
+                        return Ok(IOResult::Done(Some(parsed_ops)));
+                    }
                 }
-                StreamingState::Finished => return Ok(None),
+                StreamingState::Finished => return Ok(IOResult::Done(None)),
             }
         }
     }
@@ -2455,7 +2453,7 @@ mod tests {
             read_varint, read_varint_partial, varint_len, write_varint, DatabaseHeader,
         },
         types::{ImmutableRecord, ImmutableRecordRef, IndexInfo, Text},
-        Buffer, Completion, Value, ValueRef,
+        Buffer, Completion, IOResult, Value, ValueRef,
     };
 
     use super::{
@@ -2469,6 +2467,28 @@ mod tests {
     use crate::OpenFlags;
     use crate::{turso_assert, turso_assert_less_than};
     use tracing_subscriber::EnvFilter;
+
+    impl StreamingLogicalLogReader {
+        /// test-only helper to avoid polluting tests with wait_for_completion
+        fn next_frame_sync(
+            &mut self,
+            io: &Arc<dyn crate::IO>,
+        ) -> crate::Result<Option<Vec<ParsedOp>>> {
+            fn run_until_done<T>(
+                mut action: impl FnMut() -> crate::Result<IOResult<T>>,
+                io: &Arc<dyn crate::IO>,
+            ) -> crate::Result<T> {
+                loop {
+                    match action()? {
+                        IOResult::Done(value) => return Ok(value),
+                        IOResult::IO(completions) => completions.wait(io.as_ref())?,
+                    }
+                }
+            }
+
+            run_until_done(|| self.next_frame(io), io)
+        }
+    }
 
     fn init_tracing() {
         static INIT: Once = Once::new();
@@ -2526,7 +2546,7 @@ mod tests {
         let mut reader = StreamingLogicalLogReader::new(file, None);
         reader.read_header(io).unwrap();
         let mut ops = Vec::new();
-        while let Some(frame) = reader.next_frame(io).unwrap() {
+        while let Some(frame) = reader.next_frame_sync(io).unwrap() {
             for op in frame {
                 match op {
                     ParsedOp::UpsertTable {
@@ -3045,7 +3065,7 @@ mod tests {
             reader.read_header(&io).unwrap();
             let mut seen = 0;
             loop {
-                match reader.next_frame(&io) {
+                match reader.next_frame_sync(&io) {
                     Ok(Some(frame)) => {
                         for op in frame {
                             match op {
@@ -3132,7 +3152,10 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file, None);
         reader.read_header(&io).unwrap();
-        let frame = reader.next_frame(&io).unwrap().expect("expected one frame");
+        let frame = reader
+            .next_frame_sync(&io)
+            .unwrap()
+            .expect("expected one frame");
         assert_eq!(frame.len(), 1);
         match &frame[0] {
             ParsedOp::UpsertTable { rowid, .. } => {
@@ -3248,7 +3271,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let res = reader.next_frame(&io);
+        let res = reader.next_frame_sync(&io);
         assert!(res.unwrap().is_none());
     }
 
@@ -3320,7 +3343,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let res = reader.next_frame(&io);
+        let res = reader.next_frame_sync(&io);
         assert!(res.unwrap().is_none());
     }
 
@@ -3346,7 +3369,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let res = reader.next_frame(&io);
+        let res = reader.next_frame_sync(&io);
         assert!(res.unwrap().is_none());
     }
 
@@ -3368,7 +3391,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let res = reader.next_frame(&io);
+        let res = reader.next_frame_sync(&io);
         assert!(res.unwrap().is_none());
     }
 
@@ -3389,7 +3412,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let res = reader.next_frame(&io);
+        let res = reader.next_frame_sync(&io);
         assert!(res.unwrap().is_none());
     }
 
@@ -3605,7 +3628,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let res = reader.next_frame(&io);
+        let res = reader.next_frame_sync(&io);
         assert!(res.unwrap().is_none());
     }
 
@@ -3629,7 +3652,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let res = reader.next_frame(&io);
+        let res = reader.next_frame_sync(&io);
         assert!(res.unwrap().is_none());
     }
 
@@ -3665,7 +3688,7 @@ mod tests {
 
         // The reader skips the empty frame and returns the UpdateHeader from frame 2.
         let frame = reader
-            .next_frame(&io)
+            .next_frame_sync(&io)
             .unwrap()
             .expect("expected UpdateHeader frame after empty tx");
         assert_eq!(frame.len(), 1);
@@ -3681,7 +3704,7 @@ mod tests {
         }
 
         // Nothing left after frame 2.
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
     }
 
     /// What this test checks: Every single-bit flip in a full frame is either detected or safely rejected.
@@ -3728,7 +3751,7 @@ mod tests {
 
                 let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
                 reader.read_header(&io).unwrap();
-                let res = reader.next_frame(&io);
+                let res = reader.next_frame_sync(&io);
                 match res {
                     Err(_) | Ok(None) => {}
                     Ok(Some(frame)) => {
@@ -4003,7 +4026,10 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let frame = reader.next_frame(&io).unwrap().expect("expected one frame");
+        let frame = reader
+            .next_frame_sync(&io)
+            .unwrap()
+            .expect("expected one frame");
         assert_eq!(frame.len(), 1);
         match &frame[0] {
             ParsedOp::UpsertTable { btree_resident, .. } => {
@@ -4140,8 +4166,8 @@ mod tests {
         let header = reader.header().unwrap();
         assert_eq!(header.salt, salt_after);
 
-        assert!(!reader.next_frame(&io).unwrap().unwrap().is_empty());
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(!reader.next_frame_sync(&io).unwrap().unwrap().is_empty());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
     }
 
     /// What this test checks: Corrupting frame 1 in a multi-frame log invalidates frame 2 even
@@ -4170,7 +4196,7 @@ mod tests {
             HeaderReadResult::Valid(_)
         ));
         for _ in 0..3 {
-            reader.next_frame(&io).unwrap().unwrap();
+            reader.next_frame_sync(&io).unwrap().unwrap();
         }
 
         // Corrupt one byte in frame 1's payload (not the CRC field itself)
@@ -4192,7 +4218,7 @@ mod tests {
             HeaderReadResult::Valid(_)
         ));
         // Frame 1 is corrupted — CRC mismatch on structurally complete frame
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
         // Verify we didn't somehow get frame 2 or 3
         let valid_offset = reader.last_valid_offset();
         assert!(
@@ -4265,10 +4291,10 @@ mod tests {
         ));
 
         // Frame 1 from log A should validate fine
-        assert!(!reader.next_frame(&io).unwrap().unwrap().is_empty());
+        assert!(!reader.next_frame_sync(&io).unwrap().unwrap().is_empty());
 
         // The spliced frame from log B should fail CRC validation
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
     }
 
     fn test_enc_ctx() -> crate::storage::encryption::EncryptionContext {
@@ -4565,8 +4591,8 @@ mod tests {
     ) -> Vec<ParsedOp> {
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
         reader.read_header(io).unwrap();
-        let ops = reader.next_frame(io).unwrap().unwrap();
-        assert!(reader.next_frame(io).unwrap().is_none());
+        let ops = reader.next_frame_sync(io).unwrap().unwrap();
+        assert!(reader.next_frame_sync(io).unwrap().is_none());
         ops
     }
 
@@ -4582,8 +4608,8 @@ mod tests {
             encrypted_payload_chunk_size,
         );
         reader.read_header(io).unwrap();
-        let ops = reader.next_frame(io).unwrap().unwrap();
-        assert!(reader.next_frame(io).unwrap().is_none());
+        let ops = reader.next_frame_sync(io).unwrap().unwrap();
+        assert!(reader.next_frame_sync(io).unwrap().is_none());
         ops
     }
 
@@ -4605,7 +4631,7 @@ mod tests {
         let mut tx_index = 0usize;
         loop {
             match reader
-                .next_frame(io)
+                .next_frame_sync(io)
                 .map_err(|e| format!("failed to parse fuzz frame {tx_index}: {e}"))?
             {
                 Some(ops) => frames.push(ops),
@@ -4942,7 +4968,7 @@ mod tests {
     ) {
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
         reader.read_header(io).unwrap();
-        assert!(reader.next_frame(io).unwrap().is_none());
+        assert!(reader.next_frame_sync(io).unwrap().is_none());
     }
 
     /// Write an encrypted frame, verify the on-disk layout invariant
@@ -5016,12 +5042,12 @@ mod tests {
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
         reader.read_header(&io).unwrap();
 
-        let ops = reader.next_frame(&io).unwrap().unwrap();
+        let ops = reader.next_frame_sync(&io).unwrap().unwrap();
         assert_eq!(ops.len(), 2);
         assert_upsert_table_op(&ops[0], table_id, 1, &expected_hello_record_bytes, 100);
         assert_upsert_table_op(&ops[1], table_id, 2, &expected_world_record_bytes, 100);
 
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
     }
 
     /// What this test checks: Test-only chunk-size overrides affect both encrypted writing and
@@ -5118,11 +5144,11 @@ mod tests {
                 &enc_ctx,
                 TEST_CHUNK_SIZE,
             )
-            .unwrap_or_else(|err| {
-                panic!(
-                    "encrypted carry fuzz failed while parsing frames: root_seed={seed} case_index={case_index} forced_case_index={forced_case_index} include_forced_prefix={include_forced_prefix} case_seed={case_seed} err={err}"
-                )
-            });
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "encrypted carry fuzz failed while parsing frames: root_seed={seed} case_index={case_index} forced_case_index={forced_case_index} include_forced_prefix={include_forced_prefix} case_seed={case_seed} err={err}"
+                    )
+                });
 
             assert_eq!(
                 actual_frames,
@@ -5286,7 +5312,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
         reader.read_header(&io).unwrap();
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
     }
 
     #[test]
@@ -5554,7 +5580,7 @@ mod tests {
 
         for i in 0..5u64 {
             let ops = reader
-                .next_frame(&io)
+                .next_frame_sync(&io)
                 .unwrap()
                 .unwrap_or_else(|| panic!("frame {i}: expected Some"));
             assert_eq!(ops.len(), 1, "frame {i}");
@@ -5567,7 +5593,7 @@ mod tests {
             );
         }
 
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
     }
 
     /// AEAD integrity: wrong key and tampered ciphertext must both be rejected.
@@ -5595,7 +5621,7 @@ mod tests {
             let mut reader = StreamingLogicalLogReader::new(file, Some(wrong_key_enc_ctx()));
             reader.read_header(&io).unwrap();
 
-            assert!(reader.next_frame(&io).unwrap().is_none());
+            assert!(reader.next_frame_sync(&io).unwrap().is_none());
         }
 
         // ── Tampered TX header (commit_ts) ──
@@ -5625,7 +5651,7 @@ mod tests {
             let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
             reader.read_header(&io).unwrap();
 
-            assert!(reader.next_frame(&io).unwrap().is_none());
+            assert!(reader.next_frame_sync(&io).unwrap().is_none());
         }
 
         // ── Tampered ciphertext ──
@@ -5653,7 +5679,7 @@ mod tests {
             let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
             reader.read_header(&io).unwrap();
 
-            assert!(reader.next_frame(&io).unwrap().is_none());
+            assert!(reader.next_frame_sync(&io).unwrap().is_none());
         }
     }
 
@@ -5691,12 +5717,12 @@ mod tests {
         reader.read_header(&io).unwrap();
 
         // First frame should parse fine.
-        let ops = reader.next_frame(&io).unwrap().unwrap();
+        let ops = reader.next_frame_sync(&io).unwrap().unwrap();
         assert_eq!(ops.len(), 1);
         assert_upsert_table_op(&ops[0], (-2).into(), 0, &expected_first_record_bytes, 100);
 
         // Second frame is torn — should be EOF.
-        assert!(reader.next_frame(&io).unwrap().is_none());
+        assert!(reader.next_frame_sync(&io).unwrap().is_none());
     }
 
     // Verifies chunk-level tampering is rejected: any corruption, reorder, drop, or
@@ -5813,7 +5839,7 @@ mod tests {
             if allow_eof {
                 let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
                 reader.read_header(&io).unwrap();
-                assert!(reader.next_frame(&io).unwrap().is_none());
+                assert!(reader.next_frame_sync(&io).unwrap().is_none());
             } else {
                 assert_single_frame_invalid(file, &io, enc_ctx.clone());
             }
@@ -5893,10 +5919,10 @@ mod tests {
 
             let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx.clone()));
             reader.read_header(&io).unwrap();
-            let ops = reader.next_frame(&io).unwrap().unwrap();
+            let ops = reader.next_frame_sync(&io).unwrap().unwrap();
             assert_eq!(ops.len(), 1);
             assert_upsert_table_op(&ops[0], (-2).into(), 1, &expected_prefix_record_bytes, 500);
-            assert!(reader.next_frame(&io).unwrap().is_none());
+            assert!(reader.next_frame_sync(&io).unwrap().is_none());
         }
 
         // Keep the last chunk variable used so the compiler notices if the range math changes.
