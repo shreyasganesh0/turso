@@ -215,6 +215,7 @@
 #![allow(dead_code)]
 
 use crate::io::FileSyncType;
+use crate::mvcc::persistent_storage::logical_log::crc::RunningCrc;
 use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::turso_assert;
@@ -1116,6 +1117,43 @@ struct FrameInfo {
     commit_ts: u64,
 }
 
+mod crc {
+    #[derive(Default)]
+    pub struct RunningCrc {
+        in_progress: u32,
+        last_valid_frame: u32,
+    }
+
+    impl RunningCrc {
+        pub fn seeded(initial: u32) -> Self {
+            Self {
+                in_progress: initial,
+                last_valid_frame: initial,
+            }
+        }
+
+        pub fn commit(&mut self) {
+            self.last_valid_frame = self.in_progress;
+        }
+
+        pub fn rollback(&mut self) {
+            self.in_progress = self.last_valid_frame;
+        }
+
+        pub fn last_valid_frame(&self) -> u32 {
+            self.last_valid_frame
+        }
+
+        pub fn append(&mut self, bytes: &[u8]) {
+            self.in_progress = crc32c::crc32c_append(self.in_progress, &bytes);
+        }
+
+        pub fn matches(&self, expected_crc: u32) -> bool {
+            self.in_progress == expected_crc
+        }
+    }
+}
+
 /// Result of attempting to read and validate the logical log file header.
 #[derive(Debug, Clone)]
 pub(crate) enum HeaderReadResult {
@@ -1142,9 +1180,8 @@ pub struct StreamingLogicalLogReader {
     /// Byte offset of the end of the last fully validated transaction frame. Used during
     /// recovery to set the writer offset so that torn-tail bytes are overwritten on next append.
     last_valid_offset: usize,
-    /// Running CRC state for chained checksum validation. Seeded from the header salt;
-    /// updated after each successfully validated frame.
-    running_crc: u32,
+    /// Running CRC state for chained checksum validation. Seeded from the header salt.
+    running_crc: crc::RunningCrc,
     encryption_ctx: Option<EncryptionContext>,
     /// Plaintext bytes per encrypted payload chunk. Production uses the fixed format constant;
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
@@ -1157,6 +1194,7 @@ pub struct StreamingLogicalLogReader {
 //TODO move into a module
 macro_rules! return_empty {
     ($self: ident) => {{
+        $self.running_crc.rollback();
         $self.state = StreamingState::Finished;
         return Ok(IOResult::IO(IOCompletions::Single(Completion::new_yield())));
     }};
@@ -1182,7 +1220,7 @@ impl StreamingLogicalLogReader {
             file_size,
             state: StreamingState::ParsingFrameHeader,
             last_valid_offset: 0,
-            running_crc: 0,
+            running_crc: RunningCrc::default(),
             encryption_ctx,
             encrypted_payload_chunk_size,
             decrypt_scratch,
@@ -1216,7 +1254,7 @@ impl StreamingLogicalLogReader {
     /// Returns the running CRC state after all validated frames. Used during recovery
     /// to hand off the chain state to the writer so it can continue appending.
     pub fn running_crc(&self) -> u32 {
-        self.running_crc
+        self.running_crc.last_valid_frame()
     }
 
     fn read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
@@ -1246,7 +1284,7 @@ impl StreamingLogicalLogReader {
 
         match LogHeader::decode(&header_bytes) {
             Ok(header) => {
-                self.running_crc = derive_initial_crc(header.salt);
+                self.running_crc = crc::RunningCrc::seeded(derive_initial_crc(header.salt));
                 self.header = Some(header.clone());
                 self.offset = hdr_len;
                 self.buffer.write().clear();
@@ -1378,7 +1416,7 @@ impl StreamingLogicalLogReader {
         };
 
         // Chained CRC: seed from running_crc (derived from salt, or previous frame's CRC)
-        self.running_crc = crc32c::crc32c_append(self.running_crc, &header_bytes);
+        self.running_crc.append(&header_bytes);
 
         self.state = if op_count == 0 {
             // empty frame (legal)
@@ -1437,7 +1475,7 @@ impl StreamingLogicalLogReader {
             trailer_bytes[7],
         ]);
 
-        if crc32c_expected != self.running_crc {
+        if !self.running_crc.matches(crc32c_expected) {
             self.last_valid_offset = frame_info.start;
             return_empty!(self);
         }
@@ -1447,6 +1485,7 @@ impl StreamingLogicalLogReader {
         }
 
         self.last_valid_offset = self.offset.saturating_sub(self.bytes_can_read());
+        self.running_crc.commit();
         self.state = StreamingState::ParsingFrameHeader;
         Ok(IOResult::Done(()))
     }
@@ -1826,7 +1865,7 @@ impl StreamingLogicalLogReader {
             Some(bytes) => bytes,
             None => return empty(),
         };
-        self.running_crc = crc32c::crc32c_append(self.running_crc, &op_bytes);
+        self.running_crc.append(&op_bytes);
         let tag = op_bytes[0];
         let flags = op_bytes[1];
         let table_id_i32 = i32::from_le_bytes([op_bytes[2], op_bytes[3], op_bytes[4], op_bytes[5]]);
@@ -1859,10 +1898,8 @@ impl StreamingLogicalLogReader {
                 Ok(None) => return empty(),
                 Err(err) => return Err(err),
             };
-        self.running_crc = crc32c::crc32c_append(
-            self.running_crc,
-            &payload_len_bytes[..payload_len_bytes_len],
-        );
+        self.running_crc
+            .append(&payload_len_bytes[..payload_len_bytes_len]);
         let payload_len = usize::try_from(payload_len)
             .map_err(|e| LimboError::Corrupt(format!("payload_len overflows usize: {e}")))?;
 
@@ -1870,7 +1907,7 @@ impl StreamingLogicalLogReader {
             Some(bytes) => bytes,
             None => return empty(),
         };
-        self.running_crc = crc32c::crc32c_append(self.running_crc, &payload);
+        self.running_crc.append(&payload);
 
         let op_total_bytes = 6 + payload_len_bytes_len + payload_len;
         *payload_bytes_read = u64::try_from(op_total_bytes)
@@ -2212,7 +2249,7 @@ impl StreamingLogicalLogReader {
         });
         let c = Completion::new_read(header_buf, completion);
         let c = self.file.pread(pos, c)?;
-        io.wait_for_completion(c)?;
+        io.wait_for_completion(c)?; //TODO here
         let out = out.read().clone();
         if out.len() != len {
             return Err(LimboError::Corrupt(format!(
