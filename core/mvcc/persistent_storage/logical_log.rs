@@ -1103,7 +1103,11 @@ enum StreamingState {
     ParsingFrameTrailer {
         frame_info: FrameInfo,
         payload_bytes_read: usize,
+        header_bytes: [u8; TX_HEADER_SIZE],
     },
+    /// We have finished parsing a frame, and a new FrameIterator
+    /// needs to be retrieved from [StreamingLogicalLogReader].
+    FinishedFrame,
     /// The complete logical log has been parsed
     Finished,
 }
@@ -1201,6 +1205,67 @@ macro_rules! return_empty {
         $self.state = StreamingState::Finished;
         return Ok(IOResult::IO(IOCompletions::Single(Completion::new_yield())));
     }};
+}
+
+pub struct FrameIterator<'a> {
+    reader: &'a mut StreamingLogicalLogReader,
+    start_offset: usize,
+}
+
+impl<'a> FrameIterator<'a> {
+    fn new(reader: &'a mut StreamingLogicalLogReader) -> Self {
+        let start_offset = reader.last_valid_offset.clone();
+        Self {
+            reader,
+            start_offset,
+        }
+    }
+
+    pub(crate) fn next_record(
+        &mut self,
+        io: &Arc<dyn crate::IO>,
+    ) -> Result<IOResult<Option<ParsedOp>>> {
+        loop {
+            match self.reader.state {
+                StreamingState::ParsingFrameHeader => {
+                    self.reader.parse_frame_header(io)?;
+                }
+                StreamingState::ParsingRecord { .. } => {
+                    let op = return_if_io!(self.reader.parse_next_record(io));
+                    return Ok(IOResult::Done(Some(op)));
+                }
+                StreamingState::ParsingFrameTrailer { .. } => {
+                    return_if_io!(self.reader.parse_frame_trailer(io));
+                }
+                StreamingState::FinishedFrame | StreamingState::Finished => {
+                    return Ok(IOResult::Done(None))
+                }
+            }
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        match self.reader.state {
+            StreamingState::ParsingRecord {
+                frame_info,
+                header_bytes,
+                ..
+            }
+            | StreamingState::ParsingFrameTrailer {
+                frame_info,
+                header_bytes,
+                ..
+            } => {
+                self.reader
+                    .position_reader_after_header(frame_info, header_bytes);
+                Ok(())
+            }
+            _ => Err(LimboError::InternalError(format!(
+                "cannot reset frame iterator from state {:?}",
+                self.reader.state
+            ))),
+        }
+    }
 }
 
 impl StreamingLogicalLogReader {
@@ -1320,34 +1385,42 @@ impl StreamingLogicalLogReader {
     /// Reads the next complete transaction frame.
     ///
     /// Empty parsed frames are skipped, so callers that receive Some(frame) can rely on `frame` being non-empty.
-    pub(crate) fn next_frame(
-        &mut self,
-        io: &Arc<dyn crate::IO>,
-    ) -> Result<IOResult<Option<Vec<ParsedOp>>>> {
-        let mut parsed_ops = Vec::new();
-
-        loop {
-            match self.state {
-                StreamingState::ParsingFrameHeader => {
-                    self.parse_frame_header(io)?;
-                }
-                StreamingState::ParsingRecord { .. } => {
-                    match self.parse_next_record(io)? {
-                        IOResult::Done(parsed_op) => {
-                            parsed_ops.push(parsed_op);
-                        }
-                        IOResult::IO(completions) => completions.wait(io.as_ref())?,
-                    };
-                }
-                StreamingState::ParsingFrameTrailer { .. } => {
-                    return_if_io!(self.parse_frame_trailer(io));
-                    if !parsed_ops.is_empty() {
-                        return Ok(IOResult::Done(Some(parsed_ops)));
-                    }
-                }
-                StreamingState::Finished => return Ok(IOResult::Done(None)),
+    pub(crate) fn next_frame(&mut self) -> Result<Option<FrameIterator<'_>>> {
+        match self.state {
+            StreamingState::ParsingFrameHeader => Ok(Some(FrameIterator::new(self))),
+            StreamingState::FinishedFrame => {
+                self.state = StreamingState::ParsingFrameHeader;
+                Ok(Some(FrameIterator::new(self)))
             }
+            StreamingState::Finished => Ok(None),
+            _ => Err(LimboError::InternalError(format!(
+                "next_frame cannot be called with state {:?}",
+                self.state
+            ))),
         }
+    }
+
+    /// Reposition the reader on the first record.
+    fn position_reader_after_header(
+        &mut self,
+        frame_info: FrameInfo,
+        header_bytes: [u8; TX_HEADER_SIZE],
+    ) {
+        self.state = if frame_info.op_count == 0 {
+            // empty frame (legal)
+            StreamingState::ParsingFrameTrailer {
+                frame_info,
+                payload_bytes_read: 0,
+                header_bytes,
+            }
+        } else {
+            StreamingState::ParsingRecord {
+                record_idx: 0,
+                payload_bytes_read: 0,
+                frame_info,
+                header_bytes,
+            }
+        };
     }
 
     fn parse_frame_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
@@ -1425,20 +1498,7 @@ impl StreamingLogicalLogReader {
         // Chained CRC: seed from running_crc (derived from salt, or previous frame's CRC)
         self.io.running_crc.append(&header_bytes);
 
-        self.state = if op_count == 0 {
-            // empty frame (legal)
-            StreamingState::ParsingFrameTrailer {
-                frame_info,
-                payload_bytes_read: 0,
-            }
-        } else {
-            StreamingState::ParsingRecord {
-                record_idx: 0,
-                payload_bytes_read: 0,
-                frame_info,
-                header_bytes,
-            }
-        };
+        self.position_reader_after_header(frame_info, header_bytes);
 
         Ok(())
     }
@@ -1448,6 +1508,7 @@ impl StreamingLogicalLogReader {
             StreamingState::ParsingFrameTrailer {
                 frame_info,
                 payload_bytes_read,
+                ..
             } => (*frame_info, *payload_bytes_read),
             _ => {
                 return Err(LimboError::InternalError(
@@ -1495,7 +1556,7 @@ impl StreamingLogicalLogReader {
 
         self.last_valid_offset = self.io.offset.saturating_sub(self.io.bytes_can_read());
         self.io.running_crc.commit();
-        self.state = StreamingState::ParsingFrameHeader;
+        self.state = StreamingState::FinishedFrame;
         Ok(IOResult::Done(()))
     }
 
@@ -1909,6 +1970,7 @@ impl StreamingLogicalLogReader {
             StreamingState::ParsingFrameTrailer {
                 frame_info,
                 payload_bytes_read,
+                header_bytes,
             }
         };
 
@@ -2486,7 +2548,18 @@ mod tests {
                 }
             }
 
-            run_until_done(|| self.next_frame(io), io)
+            let mut parsed_ops: Vec<ParsedOp> = Vec::new();
+            let Some(mut frame_iterator) = self.next_frame()? else {
+                return Ok(None);
+            };
+            while let Some(record) = run_until_done(|| frame_iterator.next_record(&io), &io)? {
+                parsed_ops.push(record);
+            }
+            if parsed_ops.is_empty() {
+                return Ok(None);
+            } else {
+                return Ok(Some(parsed_ops));
+            }
         }
     }
 
