@@ -25,6 +25,7 @@ use crate::types::IOResult;
 use crate::types::ImmutableRecord;
 use crate::types::IndexInfo;
 use crate::types::SeekResult;
+use crate::File;
 use crate::IOExt;
 use crate::LimboError;
 use crate::PageSize;
@@ -33,7 +34,6 @@ use crate::ValueRef;
 use crate::{
     contains_ignore_ascii_case, eq_ignore_ascii_case, match_ignore_ascii_case, Completion,
 };
-use crate::File;
 use crate::{
     turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable, Numeric,
 };
@@ -3784,7 +3784,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
         tx_id: TxID,
     ) -> Option<RowID> {
         let mv_store_iterator = mv_store_iterator.as_mut().expect(
-            "mv_store_iterator must be initialized when calling get_row_id_for_table_in_direction",
+            "mv_store_iterator must be initialized when calling advance_cursor_and_get_row_id_for_table",
         );
 
         let tx = self
@@ -5555,9 +5555,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                     //FIXME this should be async!
                     match iter.next_record(&pager.io) {
                         Ok(IOResult::Done(value)) => break value,
-                        Ok(IOResult::IO(completions)) => {
-                            completions.wait(pager.io.as_ref())?
-                        }
+                        Ok(IOResult::IO(completions)) => completions.wait(pager.io.as_ref())?,
                         Err(LimboError::Corrupt(_)) => {
                             frame_corrupt = true;
                             break 'collect;
