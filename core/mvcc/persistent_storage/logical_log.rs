@@ -1171,6 +1171,7 @@ mod cursor {
     use crate::io::ReadComplete;
     use crate::storage::sqlite3_ondisk::read_varint;
     use crate::File;
+    use crate::Result;
     use crate::{Buffer, Completion, LimboError};
     use parking_lot::RwLock;
     use smallvec::SmallVec;
@@ -1211,7 +1212,24 @@ mod cursor {
             &mut self,
             io: &Arc<dyn crate::IO>,
             amount: usize,
-        ) -> crate::Result<Option<Vec<u8>>> {
+        ) -> Result<Option<Vec<u8>>> {
+            self.do_peek_bytes(io, amount, true)
+        }
+
+        pub fn peek_bytes(
+            &mut self,
+            io: &Arc<dyn crate::IO>,
+            amount: usize,
+        ) -> Result<Option<Vec<u8>>> {
+            self.do_peek_bytes(io, amount, false)
+        }
+
+        fn do_peek_bytes(
+            &mut self,
+            io: &Arc<dyn crate::IO>,
+            amount: usize,
+            should_advance: bool,
+        ) -> Result<Option<Vec<u8>>> {
             if self.remaining_bytes() < amount {
                 return Ok(None);
             }
@@ -1220,7 +1238,9 @@ mod cursor {
             let start = self.buffer_offset;
             let end = start + amount;
             let bytes = buffer[start..end].to_vec();
-            self.buffer_offset = end;
+            if should_advance {
+                self.buffer_offset = end;
+            }
             Ok(Some(bytes))
         }
 
