@@ -5520,14 +5520,6 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                 .any(|idx| idx.root_page == root_page)
         };
 
-        let parsed_op_commit_ts = |op: &ParsedOp| match op {
-            ParsedOp::UpsertTable { commit_ts, .. }
-            | ParsedOp::DeleteTable { commit_ts, .. }
-            | ParsedOp::UpsertIndex { commit_ts, .. }
-            | ParsedOp::DeleteIndex { commit_ts, .. }
-            | ParsedOp::UpdateHeader { commit_ts, .. } => *commit_ts,
-        };
-
         let mut current_schema = connection.schema.read().clone();
         let mut index_infos: HashMap<(MVTableId, IndexOpKind), Arc<IndexInfo>> = HashMap::default();
 
@@ -5539,35 +5531,14 @@ impl<Clock: LogicalClock> MvStore<Clock> {
             // bytes plus the index root page encoded as an MVCC table id. To turn
             // those bytes back into an index row, recovery needs IndexInfo from a
             // schema that is valid for this transaction frame.
-            //
-            // TODO: `next_frame()` is sync and cannot detect EOF without reading the next
-            // frame header, so it hands out an iterator from `FinishedFrame` state even at
-            // EOF. We discover EOF here by observing that the iterator yielded zero ops.
-            // Replace this with an `IOResult`-returning `next_frame(&io)` that peeks the
-            // next header and returns `Ok(None)` at true EOF, so callers don't have to
-            // encode this convention and legal empty frames stay distinguishable from EOF.
-            let frame: Vec<ParsedOp> = 'drain: {
-                let Some(mut iter) = reader.next_frame()? else {
-                    break 'drain Vec::new();
-                };
-                let mut ops = Vec::new();
-                loop {
-                    let next = loop {
-                        match iter.next_record(&pager.io)? {
-                            IOResult::Done(value) => break value,
-                            IOResult::IO(completions) => {
-                                completions.wait(pager.io.as_ref())?
-                            }
-                        }
-                    };
-                    match next {
-                        Some(op) => ops.push(op),
-                        None => break,
-                    }
+            let next_iter = loop {
+                //FIXME this should be async!
+                match reader.next_frame(&pager.io)? {
+                    IOResult::Done(value) => break value,
+                    IOResult::IO(completions) => completions.wait(pager.io.as_ref())?,
                 }
-                ops
             };
-            if frame.is_empty() {
+            let Some(mut iter) = next_iter else {
                 let recovered_offset = reader.last_valid_offset() as u64;
                 let recovered_running_crc = reader.running_crc();
                 self.storage.restore_logical_log_state_after_recovery(
@@ -5575,13 +5546,23 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                     recovered_running_crc,
                 );
                 break;
+            };
+            let frame_commit_ts = iter.commit_ts();
+            let mut frame: Vec<ParsedOp> = Vec::new();
+            loop {
+                let next = loop {
+                    //FIXME this should be async!
+                    match iter.next_record(&pager.io)? {
+                        IOResult::Done(value) => break value,
+                        IOResult::IO(completions) => completions.wait(pager.io.as_ref())?,
+                    }
+                };
+                match next {
+                    Some(op) => frame.push(op),
+                    None => break,
+                }
             }
 
-            let frame_commit_ts = parsed_op_commit_ts(
-                frame
-                    .first()
-                    .expect("frame is non-empty by the check above"),
-            );
             max_commit_ts_seen = max_commit_ts_seen.max(frame_commit_ts);
             if frame_commit_ts <= replay_cutoff_ts {
                 continue;

@@ -1209,16 +1209,16 @@ macro_rules! return_empty {
 
 pub struct FrameIterator<'a> {
     reader: &'a mut StreamingLogicalLogReader,
-    start_offset: usize,
+    commit_ts: u64,
 }
 
 impl<'a> FrameIterator<'a> {
-    fn new(reader: &'a mut StreamingLogicalLogReader) -> Self {
-        let start_offset = reader.last_valid_offset.clone();
-        Self {
-            reader,
-            start_offset,
-        }
+    fn new(reader: &'a mut StreamingLogicalLogReader, commit_ts: u64) -> Self {
+        Self { reader, commit_ts }
+    }
+
+    pub(crate) fn commit_ts(&self) -> u64 {
+        self.commit_ts
     }
 
     pub(crate) fn next_record(
@@ -1227,9 +1227,6 @@ impl<'a> FrameIterator<'a> {
     ) -> Result<IOResult<Option<ParsedOp>>> {
         loop {
             match self.reader.state {
-                StreamingState::ParsingFrameHeader => {
-                    self.reader.parse_frame_header(io)?;
-                }
                 StreamingState::ParsingRecord { .. } => {
                     let op = return_if_io!(self.reader.parse_next_record(io));
                     return Ok(IOResult::Done(Some(op)));
@@ -1239,6 +1236,11 @@ impl<'a> FrameIterator<'a> {
                 }
                 StreamingState::FinishedFrame | StreamingState::Finished => {
                     return Ok(IOResult::Done(None))
+                }
+                StreamingState::ParsingFrameHeader => {
+                    return Err(LimboError::InternalError(
+                        "FrameIterator unexpectedly in ParsingFrameHeader state".to_string(),
+                    ));
                 }
             }
         }
@@ -1382,21 +1384,27 @@ impl StreamingLogicalLogReader {
         self.last_valid_offset = LOG_HDR_SIZE;
     }
 
-    /// Reads the next complete transaction frame.
-    ///
-    /// Empty parsed frames are skipped, so callers that receive Some(frame) can rely on `frame` being non-empty.
-    pub(crate) fn next_frame(&mut self) -> Result<Option<FrameIterator<'_>>> {
-        match self.state {
-            StreamingState::ParsingFrameHeader => Ok(Some(FrameIterator::new(self))),
-            StreamingState::FinishedFrame => {
-                self.state = StreamingState::ParsingFrameHeader;
-                Ok(Some(FrameIterator::new(self)))
+    /// Returns a [FrameIterator] over the records of a frame. The iterator may yield 0 records, in
+    /// case of an empty frame.
+    pub(crate) fn next_frame(
+        &mut self,
+        io: &Arc<dyn crate::IO>,
+    ) -> Result<IOResult<Option<FrameIterator<'_>>>> {
+        loop {
+            match self.state {
+                StreamingState::FinishedFrame => {
+                    self.state = StreamingState::ParsingFrameHeader;
+                }
+                StreamingState::ParsingFrameHeader => {
+                    self.parse_frame_header(io)?;
+                }
+                StreamingState::ParsingRecord { frame_info, .. }
+                | StreamingState::ParsingFrameTrailer { frame_info, .. } => {
+                    let commit_ts = frame_info.commit_ts;
+                    return Ok(IOResult::Done(Some(FrameIterator::new(self, commit_ts))));
+                }
+                StreamingState::Finished => return Ok(IOResult::Done(None)),
             }
-            StreamingState::Finished => Ok(None),
-            _ => Err(LimboError::InternalError(format!(
-                "next_frame cannot be called with state {:?}",
-                self.state
-            ))),
         }
     }
 
@@ -2549,16 +2557,22 @@ mod tests {
             }
 
             let mut parsed_ops: Vec<ParsedOp> = Vec::new();
-            let Some(mut frame_iterator) = self.next_frame()? else {
+            let next_iter = loop {
+                match self.next_frame(io)? {
+                    IOResult::Done(value) => break value,
+                    IOResult::IO(completions) => completions.wait(io.as_ref())?,
+                }
+            };
+            let Some(mut frame_iterator) = next_iter else {
                 return Ok(None);
             };
             while let Some(record) = run_until_done(|| frame_iterator.next_record(&io), &io)? {
                 parsed_ops.push(record);
             }
             if parsed_ops.is_empty() {
-                return Ok(None);
+                Ok(None)
             } else {
-                return Ok(Some(parsed_ops));
+                Ok(Some(parsed_ops))
             }
         }
     }
