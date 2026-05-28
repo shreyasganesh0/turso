@@ -1238,9 +1238,7 @@ impl<'a> FrameIterator<'a> {
                 // if we reach Finished (and not FinishedFrame) while iterating a frame,
                 // it's always because the reader aborted early on a corrupted log.
                 StreamingState::Finished => {
-                    return Err(LimboError::Corrupt(
-                        "invalid logical log frame".to_string(),
-                    ));
+                    return Err(LimboError::Corrupt("invalid logical log frame".to_string()));
                 }
                 StreamingState::ParsingFrameHeader => {
                     return Err(LimboError::InternalError(
@@ -1389,8 +1387,8 @@ impl StreamingLogicalLogReader {
         self.last_valid_offset = LOG_HDR_SIZE;
     }
 
-    /// Returns a [FrameIterator] over the records of a frame. The iterator may yield 0 records, in
-    /// case of an empty frame.
+    /// Returns a [FrameIterator] over the records of a frame. Empty frames are skipped, so a
+    /// successful [FrameIterator] will always yield at least one record.
     pub(crate) fn next_frame(
         &mut self,
         io: &Arc<dyn crate::IO>,
@@ -1403,10 +1401,26 @@ impl StreamingLogicalLogReader {
                 StreamingState::ParsingFrameHeader => {
                     self.parse_frame_header(io)?;
                 }
-                StreamingState::ParsingRecord { frame_info, .. }
-                | StreamingState::ParsingFrameTrailer { frame_info, .. } => {
-                    let commit_ts = frame_info.commit_ts;
-                    return Ok(IOResult::Done(Some(FrameIterator::new(self, commit_ts))));
+                StreamingState::ParsingRecord {
+                    frame_info,
+                    header_bytes,
+                    ..
+                } => {
+                    if frame_info.op_count == 0 {
+                        self.state = StreamingState::ParsingFrameTrailer {
+                            frame_info: frame_info,
+                            payload_bytes_read: 0,
+                            header_bytes,
+                        };
+                    } else {
+                        return Ok(IOResult::Done(Some(FrameIterator::new(
+                            self,
+                            frame_info.commit_ts,
+                        ))));
+                    }
+                }
+                StreamingState::ParsingFrameTrailer { .. } => {
+                    return_if_io!(self.parse_frame_trailer(io));
                 }
                 StreamingState::Finished => return Ok(IOResult::Done(None)),
             }
@@ -2577,8 +2591,8 @@ mod tests {
                     Ok(None) => break,
                     Err(LimboError::Corrupt(err)) => {
                         tracing::warn!("aborting log recovery: {}", err);
-                        return Ok(None)
-                    },
+                        return Ok(None);
+                    }
                     Err(e) => return Err(e),
                 }
             }
