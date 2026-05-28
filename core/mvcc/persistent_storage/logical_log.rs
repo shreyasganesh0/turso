@@ -1202,7 +1202,7 @@ mod cursor {
         }
 
         pub fn remaining_bytes(&self) -> usize {
-            let bytes_in_buffer = self.bytes_can_read();
+            let bytes_in_buffer = self.bytes_left_to_read_in_buffer();
             let bytes_in_file = self.file_size.saturating_sub(self.file_offset);
             bytes_in_buffer + bytes_in_file
         }
@@ -1317,7 +1317,7 @@ mod cursor {
             io: &Arc<dyn crate::IO>,
             need: usize,
         ) -> crate::Result<()> {
-            let bytes_can_read = self.bytes_can_read();
+            let bytes_can_read = self.bytes_left_to_read_in_buffer();
             if bytes_can_read >= need {
                 return Ok(());
             }
@@ -1394,14 +1394,14 @@ mod cursor {
             Ok(())
         }
 
-        fn bytes_can_read(&self) -> usize {
+        fn bytes_left_to_read_in_buffer(&self) -> usize {
             self.bytes.read().len().saturating_sub(self.buffer_offset)
         }
 
         /// The user-facing position of the cursor. Internally, the cursor may have done some
         /// prefetching as a transparent optimization.
         pub fn position(&self) -> usize {
-            self.file_offset - self.bytes_can_read()
+            self.file_offset - self.bytes_left_to_read_in_buffer()
         }
     }
 }
