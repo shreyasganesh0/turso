@@ -1171,12 +1171,12 @@ pub(crate) enum HeaderReadResult {
 struct ReaderIo {
     file: Arc<dyn File>,
     /// Offset to read from file
-    offset: usize,
+    file_offset: usize,
+    file_size: usize,
     /// Cached buffer after io read
     buffer: Arc<RwLock<Vec<u8>>>,
     /// Position to read from loaded buffer
     buffer_offset: usize,
-    file_size: usize,
     /// Running CRC state for chained checksum validation. Seeded from the header salt.
     running_crc: crc::RunningCrc,
 }
@@ -1287,7 +1287,7 @@ impl StreamingLogicalLogReader {
         Self {
             io: ReaderIo {
                 file,
-                offset: 0,
+                file_offset: 0,
                 buffer: Arc::new(RwLock::new(Vec::with_capacity(4096))),
                 buffer_offset: 0,
                 file_size,
@@ -1320,7 +1320,7 @@ impl StreamingLogicalLogReader {
     }
 
     pub fn offset(&self) -> usize {
-        self.io.offset
+        self.io.file_offset
     }
 
     /// Returns the byte offset just past the last fully validated transaction frame.
@@ -1365,7 +1365,7 @@ impl StreamingLogicalLogReader {
             Ok(header) => {
                 self.io.running_crc = crc::RunningCrc::seeded(derive_initial_crc(header.salt));
                 self.header = Some(header.clone());
-                self.io.offset = hdr_len;
+                self.io.file_offset = hdr_len;
                 self.io.buffer.write().clear();
                 self.io.buffer_offset = 0;
                 self.last_valid_offset = hdr_len;
@@ -1381,7 +1381,7 @@ impl StreamingLogicalLogReader {
 
     fn set_invalid_header_state(&mut self) {
         self.header = None;
-        self.io.offset = LOG_HDR_SIZE;
+        self.io.file_offset = LOG_HDR_SIZE;
         self.io.buffer.write().clear();
         self.io.buffer_offset = 0;
         self.last_valid_offset = LOG_HDR_SIZE;
@@ -1451,7 +1451,7 @@ impl StreamingLogicalLogReader {
     }
 
     fn parse_frame_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
-        let frame_start = self.io.offset.saturating_sub(self.io.bytes_can_read());
+        let frame_start = self.io.file_offset.saturating_sub(self.io.bytes_can_read());
 
         if self.io.remaining_bytes() < TX_MIN_FRAME_SIZE {
             self.state = StreamingState::Finished;
@@ -1581,7 +1581,7 @@ impl StreamingLogicalLogReader {
             return_empty!(self);
         }
 
-        self.last_valid_offset = self.io.offset.saturating_sub(self.io.bytes_can_read());
+        self.last_valid_offset = self.io.file_offset.saturating_sub(self.io.bytes_can_read());
         self.io.running_crc.commit();
         self.state = StreamingState::FinishedFrame;
         Ok(IOResult::Done(()))
@@ -2090,7 +2090,7 @@ impl StreamingLogicalLogReader {
 impl ReaderIo {
     fn remaining_bytes(&self) -> usize {
         let bytes_in_buffer = self.bytes_can_read();
-        let bytes_in_file = self.file_size.saturating_sub(self.offset);
+        let bytes_in_file = self.file_size.saturating_sub(self.file_offset);
         bytes_in_buffer + bytes_in_file
     }
 
@@ -2232,17 +2232,17 @@ impl ReaderIo {
             }
 
             turso_assert!(
-                self.file_size >= self.offset,
+                self.file_size >= self.file_offset,
                 "file_size < offset",
-                { "file_size": self.file_size, "offset": self.offset }
+                { "file_size": self.file_size, "offset": self.file_offset }
             );
-            let to_read = 4096.max(still_need).min(self.file_size - self.offset);
+            let to_read = 4096.max(still_need).min(self.file_size - self.file_offset);
 
             if to_read == 0 {
                 // No more data available in file even though we need more -> corrupt
                 return Err(LimboError::Corrupt(format!(
                     "Expected to read {still_need} bytes more but reached end of file at offset {}",
-                    self.offset
+                    self.file_offset
                 )));
             }
 
@@ -2260,7 +2260,7 @@ impl ReaderIo {
                 Err(err) => Some(err),
             });
             let c = Completion::new_read(header_buf, completion);
-            let c = self.file.pread(self.offset as u64, c)?;
+            let c = self.file.pread(self.file_offset as u64, c)?;
             io.wait_for_completion(c)?;
 
             let buffer_size_after_read = self.buffer.read().len();
@@ -2269,11 +2269,11 @@ impl ReaderIo {
             if bytes_read == 0 {
                 return Err(LimboError::Corrupt(format!(
                     "Expected to read {still_need} bytes more but read 0 bytes at offset {}",
-                    self.offset
+                    self.file_offset
                 )));
             }
 
-            self.offset += bytes_read;
+            self.file_offset += bytes_read;
         }
 
         // Cleanup consumed bytes. If everything was consumed, clear avoids memmove.
