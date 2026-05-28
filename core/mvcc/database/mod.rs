@@ -5547,20 +5547,38 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                 );
                 break;
             };
-            let frame_commit_ts = iter.commit_ts();
             let mut frame: Vec<ParsedOp> = Vec::new();
-            loop {
+            let mut frame_corrupt = false;
+            let frame_commit_ts = iter.commit_ts();
+            'collect: loop {
                 let next = loop {
                     //FIXME this should be async!
-                    match iter.next_record(&pager.io)? {
-                        IOResult::Done(value) => break value,
-                        IOResult::IO(completions) => completions.wait(pager.io.as_ref())?,
+                    match iter.next_record(&pager.io) {
+                        Ok(IOResult::Done(value)) => break value,
+                        Ok(IOResult::IO(completions)) => {
+                            completions.wait(pager.io.as_ref())?
+                        }
+                        Err(LimboError::Corrupt(_)) => {
+                            frame_corrupt = true;
+                            break 'collect;
+                        }
+                        Err(e) => return Err(e),
                     }
                 };
                 match next {
                     Some(op) => frame.push(op),
                     None => break,
                 }
+            }
+            drop(iter);
+            if frame_corrupt {
+                let recovered_offset = reader.last_valid_offset() as u64;
+                let recovered_running_crc = reader.running_crc();
+                self.storage.restore_logical_log_state_after_recovery(
+                    recovered_offset,
+                    recovered_running_crc,
+                );
+                break;
             }
 
             max_commit_ts_seen = max_commit_ts_seen.max(frame_commit_ts);

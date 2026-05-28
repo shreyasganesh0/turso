@@ -1234,8 +1234,13 @@ impl<'a> FrameIterator<'a> {
                 StreamingState::ParsingFrameTrailer { .. } => {
                     return_if_io!(self.reader.parse_frame_trailer(io));
                 }
-                StreamingState::FinishedFrame | StreamingState::Finished => {
-                    return Ok(IOResult::Done(None))
+                StreamingState::FinishedFrame => return Ok(IOResult::Done(None)),
+                // if we reach Finished (and not FinishedFrame) while iterating a frame,
+                // it's always because the reader aborted early on a corrupted log.
+                StreamingState::Finished => {
+                    return Err(LimboError::Corrupt(
+                        "invalid logical log frame".to_string(),
+                    ));
                 }
                 StreamingState::ParsingFrameHeader => {
                     return Err(LimboError::InternalError(
@@ -2535,7 +2540,7 @@ mod tests {
         LOG_VERSION, TX_HEADER_SIZE, TX_TRAILER_SIZE,
     };
     use crate::OpenFlags;
-    use crate::{turso_assert, turso_assert_less_than};
+    use crate::{turso_assert, turso_assert_less_than, LimboError};
     use tracing_subscriber::EnvFilter;
 
     impl StreamingLogicalLogReader {
@@ -2566,8 +2571,16 @@ mod tests {
             let Some(mut frame_iterator) = next_iter else {
                 return Ok(None);
             };
-            while let Some(record) = run_until_done(|| frame_iterator.next_record(&io), &io)? {
-                parsed_ops.push(record);
+            loop {
+                match run_until_done(|| frame_iterator.next_record(&io), &io) {
+                    Ok(Some(record)) => parsed_ops.push(record),
+                    Ok(None) => break,
+                    Err(LimboError::Corrupt(err)) => {
+                        tracing::warn!("aborting log recovery: {}", err);
+                        return Ok(None)
+                    },
+                    Err(e) => return Err(e),
+                }
             }
             if parsed_ops.is_empty() {
                 Ok(None)
