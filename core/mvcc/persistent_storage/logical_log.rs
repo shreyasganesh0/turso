@@ -1699,11 +1699,6 @@ impl StreamingLogicalLogReader {
         self.header.as_ref()
     }
 
-    //TODO this is only used in tests, but it exposes internals. Find a better way to test behaviour.
-    pub fn offset(&self) -> usize {
-        self.cursor.position()
-    }
-
     /// Returns the byte offset just past the last fully validated transaction frame.
     /// After recovery, the log writer should resume from this offset so any torn-tail
     /// bytes beyond it are overwritten by the next append.
@@ -3448,7 +3443,7 @@ mod tests {
         reader.read_header(&io).unwrap();
         // After read_header, reader.offset = LOG_HDR_SIZE.
         // Skip frame header (TX_HEADER_SIZE) + fixed op prefix (tag+flags+table_id = 6 bytes).
-        let offset = reader.offset() + TX_HEADER_SIZE + 6; // first byte of varint payload_len
+        let offset = LOG_HDR_SIZE + TX_HEADER_SIZE + 6; // first byte of varint payload_len
         let buf = Arc::new(Buffer::new(vec![0xFF]));
         let c = file
             .pwrite(offset as u64, buf, Completion::new_write(|_| {}))
