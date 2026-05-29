@@ -215,7 +215,12 @@
 #![allow(dead_code)]
 
 use crate::io::FileSyncType;
+use crate::mvcc::persistent_storage::logical_log::op::{OpFlags, OpHeader};
+use crate::mvcc::persistent_storage::logical_log::StreamingState::Finished;
+use crate::storage::encryption::EncryptionContext;
 use crate::sync::Arc;
+use crate::types::IOCompletions;
+use crate::File;
 use crate::IOResult;
 use crate::{
     mvcc::database::{LogRecord, MVTableId, Row, RowID, RowKey, RowVersion, SortableIndexKey},
@@ -226,11 +231,8 @@ use crate::{
     Buffer, Completion, CompletionError, LimboError, Result,
 };
 use crate::{return_if_io, turso_assert};
-
-use crate::mvcc::persistent_storage::logical_log::StreamingState::Finished;
-use crate::storage::encryption::EncryptionContext;
-use crate::types::IOCompletions;
-use crate::File;
+use std::fmt::Debug;
+use std::hash::Hash;
 
 /// Logical log size in bytes at which a committing transaction will trigger a checkpoint.
 /// Default to the size of 1000 SQLite WAL frames; disable by setting a negative value.
@@ -263,8 +265,6 @@ const OP_UPSERT_INDEX: u8 = 2;
 const OP_DELETE_INDEX: u8 = 3;
 /// Frame-local database-header mutation (payload = serialized `DatabaseHeader`).
 const OP_UPDATE_HEADER: u8 = 4;
-
-const OP_FLAG_BTREE_RESIDENT: u8 = 1 << 0;
 
 pub(crate) const TX_HEADER_SIZE: usize = 24; // FRAME_MAGIC(4) + payload_size(8) + op_count(4) + commit_ts(8)
 const TX_TRAILER_SIZE: usize = 8; // crc32c(4) + END_MAGIC(4)
@@ -834,9 +834,9 @@ pub(crate) fn serialize_op_entry(buffer: &mut Vec<u8>, row_version: &RowVersion)
         (RowKey::Record(_), true) => OP_DELETE_INDEX,
     };
 
-    let mut flags = 0u8;
+    let mut flags = OpFlags::empty();
     if row_version.btree_resident {
-        flags |= OP_FLAG_BTREE_RESIDENT;
+        flags |= OpFlags::OP_FLAG_BTREE_RESIDENT;
     }
 
     let table_id_i64: i64 = row_version.row.id.table_id.into();
@@ -851,7 +851,7 @@ pub(crate) fn serialize_op_entry(buffer: &mut Vec<u8>, row_version: &RowVersion)
     let table_id_i32 = table_id_i64 as i32;
 
     buffer.push(tag);
-    buffer.push(flags);
+    buffer.push(flags.bits());
     buffer.extend_from_slice(&table_id_i32.to_le_bytes());
 
     match tag {
@@ -949,20 +949,20 @@ fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<Option<(Parse
     }
 
     let tag = buf[0];
-    let flags = buf[1];
+    let Some(flags) = OpFlags::from_bits(buf[1]) else {
+        return Err(LimboError::Corrupt("invalid op flags".into()));
+    };
     let table_id_i32 = i32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
 
     let table_id: Option<MVTableId> = match tag {
         OP_UPSERT_TABLE | OP_DELETE_TABLE | OP_UPSERT_INDEX | OP_DELETE_INDEX => {
-            if flags & !OP_FLAG_BTREE_RESIDENT != 0 || table_id_i32 >= 0 {
-                return Err(LimboError::Corrupt(
-                    "Invalid op flags or non-negative table_id".into(),
-                ));
+            if table_id_i32 >= 0 {
+                return Err(LimboError::Corrupt("non-negative table_id".into()));
             }
             Some(MVTableId::from(table_id_i32 as i64))
         }
         OP_UPDATE_HEADER => {
-            if flags != 0 || table_id_i32 != 0 {
+            if !flags.is_empty() || table_id_i32 != 0 {
                 return Err(LimboError::Corrupt(
                     "Invalid UPDATE_HEADER flags/table_id".into(),
                 ));
@@ -971,7 +971,7 @@ fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<Option<(Parse
         }
         _ => return Err(LimboError::Corrupt(format!("Unknown op tag: {tag}"))),
     };
-    let btree_resident = (flags & OP_FLAG_BTREE_RESIDENT) != 0;
+    let btree_resident = flags.contains(OpFlags::OP_FLAG_BTREE_RESIDENT);
 
     let Some((payload_len_u64, varint_bytes)) = read_varint_partial(&buf[6..])? else {
         return Ok(None);
@@ -1549,11 +1549,9 @@ impl StreamingLogicalLogReader {
         commit_ts: u64,
         payload_bytes_read: &mut usize,
     ) -> crate::Result<IOResult<Option<ParsedOp>>> {
-        let empty = || Ok(IOResult::Done(None));
-
         let op_bytes = match self.cursor.consume_fixed::<6>(io)? {
             Some(bytes) => bytes,
-            None => return empty(),
+            None => return_empty!(self),
         };
         self.running_crc.append(&op_bytes);
         let OpHeader {
@@ -1561,7 +1559,7 @@ impl StreamingLogicalLogReader {
             flags,
             table_id,
         } = OpHeader::from_bytes(&op_bytes)?;
-        let btree_resident = (flags & OP_FLAG_BTREE_RESIDENT) != 0;
+        let btree_resident = flags.contains(OpFlags::OP_FLAG_BTREE_RESIDENT);
 
         let (payload_len, payload_len_bytes, payload_len_bytes_len) =
             match self.cursor.consume_varint(io) {
@@ -1569,7 +1567,9 @@ impl StreamingLogicalLogReader {
                     let len = bytes.len();
                     (value, bytes, len)
                 }
-                Ok(None) => return empty(),
+                Ok(None) => {
+                    return_empty!(self);
+                }
                 Err(err) => return Err(err),
             };
         self.running_crc
@@ -1579,7 +1579,9 @@ impl StreamingLogicalLogReader {
 
         let payload = match self.cursor.consume_bytes(io, payload_len)? {
             Some(bytes) => bytes,
-            None => return empty(),
+            None => {
+                return_empty!(self);
+            }
         };
         self.running_crc.append(&payload);
 
@@ -2466,45 +2468,66 @@ impl StreamingLogicalLogReader {
     }
 }
 
-struct OpHeader {
-    tag: u8,
-    flags: u8,
-    table_id: Option<MVTableId>,
-}
+mod op {
+    use crate::mvcc::database::MVTableId;
+    use crate::mvcc::persistent_storage::logical_log::{
+        OP_DELETE_INDEX, OP_DELETE_TABLE, OP_UPDATE_HEADER, OP_UPSERT_INDEX, OP_UPSERT_TABLE,
+    };
+    use crate::LimboError;
+    use bitflags::bitflags;
 
-impl OpHeader {
-    /// Op header (6 bytes): tag(1) | flags(1) | table_id(4, little-endian i32)
-    fn from_bytes(bytes: &[u8; 6]) -> Result<OpHeader> {
-        let tag = bytes[0];
-        let flags = bytes[1];
-        let table_id_i32 = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-        let table_id = match tag {
-            OP_UPSERT_TABLE | OP_DELETE_TABLE | OP_UPSERT_INDEX | OP_DELETE_INDEX => {
-                if flags & !OP_FLAG_BTREE_RESIDENT != 0 || table_id_i32 >= 0 {
-                    return Err(LimboError::Corrupt(format!(
-                        "invalid op flags={flags:#x} or table_id={table_id_i32} for tag={tag}"
-                    )));
-                }
-                Some(MVTableId::from(table_id_i32 as i64))
-            }
-            OP_UPDATE_HEADER => {
-                if flags != 0 || table_id_i32 != 0 {
-                    return Err(LimboError::Corrupt(format!(
-                        "OP_UPDATE_HEADER has non-zero flags={flags:#x} or table_id={table_id_i32}"
-                    )));
-                }
-                None
-            }
-            _ => {
-                return Err(LimboError::Corrupt(format!("unknown op tag {tag}")));
-            }
-        };
+    pub(super) struct OpHeader {
+        pub(super) tag: u8,
+        pub(super) flags: OpFlags,
+        pub(super) table_id: Option<MVTableId>,
+    }
 
-        Ok(Self {
-            tag,
-            flags,
-            table_id,
-        })
+    impl OpHeader {
+        /// Op header (6 bytes): tag(1) | flags(1) | table_id(4, little-endian i32)
+        pub(super) fn from_bytes(bytes: &[u8; 6]) -> crate::Result<OpHeader> {
+            let tag = bytes[0];
+            let Some(flags) = OpFlags::from_bits(bytes[1]) else {
+                return Err(LimboError::Corrupt(format!(
+                    "invalid op flags={:?}",
+                    bytes[1]
+                )));
+            };
+            let table_id_i32 = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+            let table_id = match tag {
+                OP_UPSERT_TABLE | OP_DELETE_TABLE | OP_UPSERT_INDEX | OP_DELETE_INDEX => {
+                    if table_id_i32 >= 0 {
+                        return Err(LimboError::Corrupt(format!(
+                            "non-negative table_id={table_id_i32} for tag={tag}"
+                        )));
+                    }
+                    Some(MVTableId::from(table_id_i32 as i64))
+                }
+                OP_UPDATE_HEADER => {
+                    if !flags.is_empty() || table_id_i32 != 0 {
+                        return Err(LimboError::Corrupt(format!(
+                            "OP_UPDATE_HEADER has non-zero flags={flags:?} or table_id={table_id_i32}"
+                        )));
+                    }
+                    None
+                }
+                _ => {
+                    return Err(LimboError::Corrupt(format!("unknown op tag {tag}")));
+                }
+            };
+
+            Ok(Self {
+                tag,
+                flags,
+                table_id,
+            })
+        }
+    }
+
+    bitflags! {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+            pub struct OpFlags : u8 {
+                const OP_FLAG_BTREE_RESIDENT = 1 << 0;
+        }
     }
 }
 
