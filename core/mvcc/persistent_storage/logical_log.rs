@@ -233,7 +233,6 @@ use crate::{
     Buffer, Completion, CompletionError, LimboError, Result,
 };
 use crate::{return_if_io, turso_assert};
-use regex_syntax::parse;
 use std::fmt::Debug;
 use std::hash::Hash;
 use turso_macros::turso_soft_unreachable;
@@ -1165,7 +1164,7 @@ mod crc {
         }
 
         pub fn append(&mut self, bytes: &[u8]) {
-            self.in_progress = crc32c::crc32c_append(self.in_progress, &bytes);
+            self.in_progress = crc32c::crc32c_append(self.in_progress, bytes);
         }
 
         pub fn matches(&self, expected_crc: u32) -> bool {
@@ -1504,13 +1503,13 @@ impl<'a> FrameIterator<'a> {
                 StreamingState::ParsingFrameTrailer { .. } => {
                     return_if_io!(self.reader.parse_frame_trailer(io));
                 }
-                StreamingState::FinishedFrame { .. } => return Ok(IOResult::Done(None)),
+                StreamingState::FinishedFrame => return Ok(IOResult::Done(None)),
                 // if we reach Finished (and not FinishedFrame) while iterating a frame,
                 // it's always because the reader aborted early on a corrupted log.
                 StreamingState::Finished => {
                     return Err(LimboError::Corrupt("invalid logical log frame".to_string()));
                 }
-                StreamingState::ParsingFrameHeader { .. } => {
+                StreamingState::ParsingFrameHeader => {
                     return Err(LimboError::InternalError(
                         "FrameIterator unexpectedly in ParsingFrameHeader state".to_string(),
                     ));
@@ -1637,7 +1636,7 @@ impl StreamingLogicalLogReader {
                     table_id,
                     rowid,
                     record_bytes,
-                    commit_ts: commit_ts,
+                    commit_ts,
                     btree_resident,
                 }
             }
@@ -1656,7 +1655,7 @@ impl StreamingLogicalLogReader {
                 let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
                 ParsedOp::DeleteTable {
                     rowid,
-                    commit_ts: commit_ts,
+                    commit_ts,
                     btree_resident,
                 }
             }
@@ -1665,7 +1664,7 @@ impl StreamingLogicalLogReader {
                 ParsedOp::UpsertIndex {
                     table_id,
                     payload,
-                    commit_ts: commit_ts,
+                    commit_ts,
                     btree_resident,
                 }
             }
@@ -1674,7 +1673,7 @@ impl StreamingLogicalLogReader {
                 ParsedOp::DeleteIndex {
                     table_id,
                     payload,
-                    commit_ts: commit_ts,
+                    commit_ts,
                     btree_resident,
                 }
             }
@@ -1696,7 +1695,7 @@ impl StreamingLogicalLogReader {
                 }
                 ParsedOp::UpdateHeader {
                     header,
-                    commit_ts: commit_ts,
+                    commit_ts,
                 }
             }
             _ => {
@@ -1900,7 +1899,7 @@ impl StreamingLogicalLogReader {
                 } => {
                     if frame_info.op_count == 0 {
                         self.state = StreamingState::ParsingFrameTrailer {
-                            frame_info: frame_info,
+                            frame_info,
                             payload_bytes_read: 0,
                             header_bytes,
                         };
@@ -2205,7 +2204,7 @@ impl StreamingLogicalLogReader {
         // this scenario can happen when carry contains the prefix, but the op spans over current
         // chunk and then on multiple chunks.
         if carry.len() < carried_op_total_len {
-            if plaintext.len() == 0 {
+            if plaintext.is_empty() {
                 return Ok(false);
             }
             let take = (carried_op_total_len - carry.len()).min(plaintext.len());
@@ -2426,9 +2425,9 @@ impl StreamingLogicalLogReader {
     }
 
     // After this, `self.scratch_buffer` will contain exactly the decrypted plaintext.
-    fn parse_encrypted_chunk<'a>(
+    fn parse_encrypted_chunk(
         //TODO rename to decrypt_chunk, it doesn't parse anything
-        &'a mut self,
+        &mut self,
         io: &Arc<dyn crate::IO>,
         payload_ctx: &EncryptedPayloadReadContext,
         chunk_index: usize,
@@ -2777,7 +2776,7 @@ mod tests {
                 return Ok(None);
             };
             loop {
-                match run_until_done(|| frame_iterator.next_record(&io), &io) {
+                match run_until_done(|| frame_iterator.next_record(io), io) {
                     Ok(Some(record)) => parsed_ops.push(record),
                     Ok(None) => break,
                     Err(LimboError::Corrupt(err)) => {
