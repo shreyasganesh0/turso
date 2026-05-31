@@ -1693,10 +1693,7 @@ impl StreamingLogicalLogReader {
                         "OP_UPDATE_HEADER has invalid SQLite magic".to_string(),
                     ));
                 }
-                ParsedOp::UpdateHeader {
-                    header,
-                    commit_ts,
-                }
+                ParsedOp::UpdateHeader { header, commit_ts }
             }
             _ => {
                 return Err(LimboError::Corrupt(format!(

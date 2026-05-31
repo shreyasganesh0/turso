@@ -1110,8 +1110,11 @@ fn test_recover_logical_log_short_file_ignored() {
     conn.db.io.wait_for_completion(c).unwrap();
     assert_eq!(file.size().unwrap(), 1);
 
-    let recovered =
-        run_until_done(|| mvcc_store.maybe_recover_logical_log(conn.clone()), &conn.db.io).unwrap();
+    let recovered = run_until_done(
+        || mvcc_store.maybe_recover_logical_log(conn.clone()),
+        &conn.db.io,
+    )
+    .unwrap();
     assert!(!recovered);
 }
 
