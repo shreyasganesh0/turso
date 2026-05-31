@@ -214,6 +214,7 @@
 //! Frame-level atomicity only: torn tails are discarded; partially written frames are not salvaged.
 #![allow(dead_code)]
 
+use crate::alloc::VecDeque;
 use crate::io::FileSyncType;
 use crate::mvcc::persistent_storage::logical_log::op::{OpFlags, OpHeader};
 use crate::mvcc::persistent_storage::logical_log::StreamingState::Finished;
@@ -222,6 +223,7 @@ use crate::sync::Arc;
 use crate::types::IOCompletions;
 use crate::File;
 use crate::IOResult;
+use crate::LimboError::InternalError;
 use crate::{
     mvcc::database::{LogRecord, MVTableId, Row, RowID, RowKey, RowVersion, SortableIndexKey},
     storage::sqlite3_ondisk::{
@@ -231,8 +233,10 @@ use crate::{
     Buffer, Completion, CompletionError, LimboError, Result,
 };
 use crate::{return_if_io, turso_assert};
+use regex_syntax::parse;
 use std::fmt::Debug;
 use std::hash::Hash;
+use turso_macros::turso_soft_unreachable;
 
 /// Logical log size in bytes at which a committing transaction will trigger a checkpoint.
 /// Default to the size of 1000 SQLite WAL frames; disable by setting a negative value.
@@ -1099,6 +1103,20 @@ enum StreamingState {
         header_bytes: [u8; TX_HEADER_SIZE],
         frame_info: FrameInfo,
     },
+    ParsingEncryptedRecord {
+        record_idx: usize,
+        payload_bytes_read: usize,
+        header_bytes: [u8; TX_HEADER_SIZE],
+        frame_info: FrameInfo,
+
+        // *** start encryption-specific fields ***
+        chunk_idx: usize,
+        /// Bytes belonging to the start of a ParsedOp leftover from the last decrypted chunk.
+        carry: Vec<u8>,
+        /// One chunk may contain multiple ops, but [FrameIterator] only yield one at a time, so we
+        /// push ops to the back of this queue when parsing, and pop from the front when yielding.
+        parsed_ops: VecDeque<ParsedOp>,
+    },
     ParsingFrameTrailer {
         frame_info: FrameInfo,
         payload_bytes_read: usize,
@@ -1237,6 +1255,7 @@ mod cursor {
             let buffer = self.bytes.read();
             let start = self.buffer_offset;
             let end = start + amount;
+            //TODO see if we can skip the cloning by returning some sort of read-lock borrow guard
             let bytes = buffer[start..end].to_vec();
             if should_advance {
                 self.buffer_offset = end;
@@ -1440,7 +1459,7 @@ pub struct StreamingLogicalLogReader {
     encrypted_payload_chunk_size: usize,
     // Reused scratch buffer for decrypted chunk plaintext. Kept on the reader so encrypted
     // recovery can reuse the allocation across chunks and transaction frames.
-    decrypt_scratch: Vec<u8>,
+    scratch_buffer: Vec<u8>,
     /// Running CRC state for chained checksum validation. Seeded from the header salt.
     running_crc: crc::RunningCrc,
 }
@@ -1478,16 +1497,20 @@ impl<'a> FrameIterator<'a> {
                     let op = return_if_io!(self.reader.parse_next_record(io));
                     return Ok(IOResult::Done(Some(op)));
                 }
+                StreamingState::ParsingEncryptedRecord { .. } => {
+                    let op = return_if_io!(self.reader.parse_next_encrypted_record(io));
+                    return Ok(IOResult::Done(Some(op)));
+                }
                 StreamingState::ParsingFrameTrailer { .. } => {
                     return_if_io!(self.reader.parse_frame_trailer(io));
                 }
-                StreamingState::FinishedFrame => return Ok(IOResult::Done(None)),
+                StreamingState::FinishedFrame { .. } => return Ok(IOResult::Done(None)),
                 // if we reach Finished (and not FinishedFrame) while iterating a frame,
                 // it's always because the reader aborted early on a corrupted log.
                 StreamingState::Finished => {
                     return Err(LimboError::Corrupt("invalid logical log frame".to_string()));
                 }
-                StreamingState::ParsingFrameHeader => {
+                StreamingState::ParsingFrameHeader { .. } => {
                     return Err(LimboError::InternalError(
                         "FrameIterator unexpectedly in ParsingFrameHeader state".to_string(),
                     ));
@@ -1497,26 +1520,29 @@ impl<'a> FrameIterator<'a> {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        match self.reader.state {
+        let (frame_info, header_bytes) = match self.reader.state {
             StreamingState::ParsingRecord {
                 frame_info,
                 header_bytes,
                 ..
             }
-            | StreamingState::ParsingFrameTrailer {
+            | StreamingState::ParsingEncryptedRecord {
                 frame_info,
                 header_bytes,
                 ..
-            } => {
-                self.reader
-                    .position_reader_after_header(frame_info, header_bytes);
-                Ok(())
+            } => (frame_info, header_bytes),
+            _ => {
+                return Err(LimboError::InternalError(format!(
+                    "cannot reset frame iterator from state {:?}",
+                    self.reader.state
+                )))
             }
-            _ => Err(LimboError::InternalError(format!(
-                "cannot reset frame iterator from state {:?}",
-                self.reader.state
-            ))),
-        }
+        };
+
+        self.reader
+            .position_reader_after_header(frame_info, header_bytes);
+
+        Ok(())
     }
 }
 
@@ -1537,7 +1563,7 @@ impl StreamingLogicalLogReader {
             last_valid_offset: 0,
             encryption_ctx,
             encrypted_payload_chunk_size,
-            decrypt_scratch,
+            scratch_buffer: decrypt_scratch,
             running_crc: crc::RunningCrc::default(),
         }
     }
@@ -1549,6 +1575,7 @@ impl StreamingLogicalLogReader {
         commit_ts: u64,
         payload_bytes_read: &mut usize,
     ) -> crate::Result<IOResult<Option<ParsedOp>>> {
+        //FIXME this is not reentrant!
         let op_bytes = match self.cursor.consume_fixed::<6>(io)? {
             Some(bytes) => bytes,
             None => return_empty!(self),
@@ -1682,6 +1709,99 @@ impl StreamingLogicalLogReader {
         Ok(IOResult::Done(Some(parsed_op)))
     }
 
+    fn parse_encrypted_op(
+        &mut self,
+        io: &Arc<dyn crate::IO>,
+    ) -> crate::Result<IOResult<Option<ParsedOp>>> {
+        fn queued_op(state: &mut StreamingState) -> Result<Option<ParsedOp>> {
+            let StreamingState::ParsingEncryptedRecord { parsed_ops, .. } = state else {
+                return Err(InternalError(
+                    "unexpected state in parse_encrypted_op".into(),
+                ));
+            };
+            Ok(parsed_ops.pop_front())
+        }
+        fn assert_carry_is_empty(state: &mut StreamingState) -> Result<()> {
+            let StreamingState::ParsingEncryptedRecord { carry, .. } = state else {
+                return Err(InternalError(
+                    "unexpected state in parse_encrypted_op".into(),
+                ));
+            };
+            if !carry.is_empty() {
+                return Err(LimboError::InternalError(
+                    "carry must be empty before parsing fresh ops from the current decrypted chunk"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        if let Some(parsed_op) = queued_op(&mut self.state)? {
+            return Ok(IOResult::Done(Some(parsed_op)));
+        }
+
+        let (nonce_size, tag_size) = {
+            let enc = self
+                .encryption_ctx
+                .as_ref()
+                .expect("encryption_ctx must be set for encrypted payload");
+            (enc.nonce_size(), enc.tag_size())
+        };
+        let salt = self
+            .header
+            .as_ref()
+            .expect("log header must be read before parsing")
+            .salt;
+
+        let StreamingState::ParsingEncryptedRecord { frame_info, .. } = self.state else {
+            return Err(InternalError(
+                "unexpected state in parse_encrypted_op".into(),
+            ));
+        };
+
+        let payload_ctx = EncryptedPayloadReadContext {
+            frame_info,
+            salt,
+            nonce_size,
+            tag_size,
+        };
+        let chunk_count = encrypted_payload_chunk_count(
+            frame_info.payload_size,
+            self.encrypted_payload_chunk_size,
+        );
+
+        loop {
+            {
+                if let Some(parsed_op) = queued_op(&mut self.state)? {
+                    return Ok(IOResult::Done(Some(parsed_op)));
+                }
+            }
+
+            let StreamingState::ParsingEncryptedRecord { chunk_idx, .. } = self.state else {
+                return Err(InternalError(
+                    "unexpected state in parse_encrypted_op".into(),
+                ));
+            };
+            if chunk_idx >= chunk_count {
+                // No more chunks. If carry has leftover, that's corruption
+                // (op started but never completed). Otherwise just EOF.
+                let carry_empty = match &self.state {
+                    StreamingState::ParsingEncryptedRecord { carry, .. } => carry.is_empty(),
+                    _ => true,
+                };
+                if !carry_empty {
+                    return Err(LimboError::Corrupt(
+                        "encrypted payload exhausted with trailing carry".into(),
+                    ));
+                }
+                return Ok(IOResult::Done(None));
+            }
+
+            if !self.parse_encrypted_chunk(io, &payload_ctx, chunk_idx)? {
+                return Ok(IOResult::Done(None));
+            }
+        }
+    }
+
     pub fn new(file: Arc<dyn File>, encryption_ctx: Option<EncryptionContext>) -> Self {
         Self::new_internal(file, encryption_ctx, ENCRYPTED_PAYLOAD_CHUNK_SIZE)
     }
@@ -1772,6 +1892,11 @@ impl StreamingLogicalLogReader {
                     frame_info,
                     header_bytes,
                     ..
+                }
+                | StreamingState::ParsingEncryptedRecord {
+                    frame_info,
+                    header_bytes,
+                    ..
                 } => {
                     if frame_info.op_count == 0 {
                         self.state = StreamingState::ParsingFrameTrailer {
@@ -1794,7 +1919,6 @@ impl StreamingLogicalLogReader {
         }
     }
 
-    /// Reposition the reader on the first record.
     fn position_reader_after_header(
         &mut self,
         frame_info: FrameInfo,
@@ -1807,12 +1931,22 @@ impl StreamingLogicalLogReader {
                 payload_bytes_read: 0,
                 header_bytes,
             }
-        } else {
-            StreamingState::ParsingRecord {
-                record_idx: 0,
-                payload_bytes_read: 0,
+        } else if self.encryption_ctx.is_some() {
+            StreamingState::ParsingEncryptedRecord {
                 frame_info,
                 header_bytes,
+                record_idx: Default::default(),
+                payload_bytes_read: Default::default(),
+                chunk_idx: Default::default(),
+                carry: Vec::with_capacity(self.encrypted_payload_chunk_size),
+                parsed_ops: VecDeque::new(),
+            }
+        } else {
+            StreamingState::ParsingRecord {
+                frame_info,
+                header_bytes,
+                record_idx: Default::default(),
+                payload_bytes_read: Default::default(),
             }
         };
     }
@@ -1958,27 +2092,23 @@ impl StreamingLogicalLogReader {
         self.cursor.remaining_bytes() == 0
     }
 
-    /// Parse as many complete ops as possible from decrypted plaintext, up to `op_count` and
-    /// starting at `start`.
-    /// Returns how many plaintext bytes were fully consumed into `parsed_ops`.
-    fn parse_decrypted_chunk_ops(
-        plaintext: &[u8],
-        start: usize,
-        parsed_ops: &mut Vec<ParsedOp>,
-        op_count: u32,
+    /// Parse as many complete ops as possible from decrypted plaintext, up to `op_count`.
+    fn parse_ops_from_plaintext(
+        plaintext: &mut &[u8],
+        parsed_ops: &mut VecDeque<ParsedOp>,
+        max_ops_to_parse: u32,
         commit_ts: u64,
-    ) -> Result<usize> {
-        let mut consumed = 0usize;
-        while parsed_ops.len() < op_count as usize {
-            match try_parse_one_op_from_buf(&plaintext[start + consumed..], commit_ts)? {
+    ) -> Result<()> {
+        while parsed_ops.len() < max_ops_to_parse as usize {
+            match try_parse_one_op_from_buf(plaintext, commit_ts)? {
                 Some((op, bytes_consumed)) => {
-                    consumed += bytes_consumed;
-                    parsed_ops.push(op);
+                    *plaintext = &plaintext[bytes_consumed..];
+                    parsed_ops.push_back(op);
                 }
                 None => break,
             }
         }
-        Ok(consumed)
+        Ok(())
     }
 
     fn carried_op_total_len_if_known(buf: &[u8]) -> Result<Option<usize>> {
@@ -2014,105 +2144,19 @@ impl StreamingLogicalLogReader {
     // This is the maximum prefix length needed to determine total_len for a partial op.
     const MAX_SERIALIZED_OP_PREFIX_LEN: usize = 15;
 
-    fn read_and_decrypt_encrypted_chunk(
-        &mut self,
-        _io: &Arc<dyn crate::IO>,
-        _payload_ctx: &EncryptedPayloadReadContext,
-        _chunk_index: usize,
-        _running_crc: u32,
-    ) -> Result<EncryptedChunkReadResult> {
-        todo!()
-    }
-
-    // /// given the chunk index, read the chunk off the disk and decrypt it
-    // fn read_and_decrypt_encrypted_chunk(
-    //     &mut self,
-    //     io: &Arc<dyn crate::IO>,
-    //     payload_ctx: &EncryptedPayloadReadContext,
-    //     chunk_index: usize,
-    //     running_crc: u32,
-    // ) -> Result<EncryptedChunkReadResult> {
-    //     // first we gotta figure out, how many bytes to read off the disk, its either
-    //     // `self.encrypted_payload_chunk_size` or the remainder in the last chunk
-    //     let plaintext_len = encrypted_chunk_plaintext_len(
-    //         payload_ctx.payload_size,
-    //         chunk_index,
-    //         self.encrypted_payload_chunk_size,
-    //     )?;
-    //     let on_disk_size =
-    //         encrypted_chunk_blob_size(plaintext_len, payload_ctx.tag_size, payload_ctx.nonce_size)?;
-    //     let chunk_count = encrypted_payload_chunk_count(
-    //         payload_ctx.payload_size,
-    //         self.encrypted_payload_chunk_size,
-    //     );
-    //     let is_last_chunk = chunk_index + 1 == chunk_count;
-    //
-    //     let aad = build_encrypted_chunk_aad(
-    //         payload_ctx.salt,
-    //         is_last_chunk.then_some(payload_ctx.payload_size as u64),
-    //         payload_ctx.op_count,
-    //         payload_ctx.commit_ts,
-    //         u32::try_from(chunk_index).map_err(|_| {
-    //             LimboError::Corrupt("encrypted payload chunk index exceeds u32".to_string())
-    //         })?,
-    //     );
-    //
-    //     if self.cursor.remaining_bytes() < on_disk_size {
-    //         return Ok(EncryptedChunkReadResult::Eof);
-    //     }
-    //     self.cursor.read_more_data(io, on_disk_size)?;
-    //     let start = self.cursor.buffer_offset;
-    //     let end = start + on_disk_size;
-    //
-    //     let (next_crc, decrypted_plaintext_len) = {
-    //         let encryption_ctx = self
-    //             .encryption_ctx
-    //             .as_ref()
-    //             .expect("encryption_ctx must be set for encrypted payload");
-    //         let decrypt_scratch = &mut self.decrypt_scratch;
-    //         let buffer = self.cursor.bytes.read();
-    //         let blob = &buffer[start..end];
-    //         let next_crc = crc32c::crc32c_append(running_crc, blob);
-    //         let ciphertext = &blob[..plaintext_len + payload_ctx.tag_size];
-    //         let nonce = &blob[plaintext_len + payload_ctx.tag_size..];
-    //         encryption_ctx
-    //             .decrypt_chunk_into(ciphertext, nonce, &aad, decrypt_scratch)
-    //             .map_err(|e| {
-    //                 LimboError::Corrupt(format!(
-    //                     "decrypt_chunk failed for chunk {chunk_index}: {e}"
-    //                 ))
-    //             })?;
-    //         (next_crc, decrypt_scratch.len())
-    //     };
-    //
-    //     self.cursor.buffer_offset = end;
-    //     if decrypted_plaintext_len != plaintext_len {
-    //         return Err(LimboError::Corrupt(format!(
-    //             "decrypted chunk length mismatch: expected {plaintext_len}, got {decrypted_plaintext_len}"
-    //         )));
-    //     }
-    //
-    //     Ok(EncryptedChunkReadResult::Ok {
-    //         running_crc: next_crc,
-    //     })
-    // }
-
     /// Extend the carried partial op with enough bytes from the current plaintext chunk to decode
     /// its total serialized length. Returns `Ok(None)` if this chunk still does not provide enough
     /// prefix bytes and the caller must continue with the next chunk.
     fn try_resolve_carried_encrypted_op_total_len(
         carry: &mut Vec<u8>,
-        plaintext: &[u8],
-        plaintext_start: &mut usize,
+        plaintext: &mut &[u8],
     ) -> Result<Option<usize>> {
         loop {
             if let Some(total_len) = Self::carried_op_total_len_if_known(carry)? {
                 return Ok(Some(total_len));
             }
 
-            let available = plaintext.len().saturating_sub(*plaintext_start);
-            if available == 0 {
-                // i.e. no more bytes left in the current plaintext chunk to read more.
+            if plaintext.is_empty() {
                 return Ok(None);
             }
 
@@ -2122,8 +2166,8 @@ impl StreamingLogicalLogReader {
                 ));
             }
 
-            carry.push(plaintext[*plaintext_start]);
-            *plaintext_start += 1;
+            carry.push(plaintext[0]);
+            *plaintext = &plaintext[1..]
         }
     }
 
@@ -2133,9 +2177,8 @@ impl StreamingLogicalLogReader {
     /// chunk bytes are still needed.
     fn try_finish_carried_encrypted_op(
         carry: &mut Vec<u8>,
-        plaintext: &[u8],
-        plaintext_start: &mut usize,
-        parsed_ops: &mut Vec<ParsedOp>,
+        plaintext: &mut &[u8],
+        parsed_ops: &mut VecDeque<ParsedOp>,
         op_count: u32,
         commit_ts: u64,
     ) -> Result<bool> {
@@ -2144,7 +2187,7 @@ impl StreamingLogicalLogReader {
 
         // lets try to parse the length of this op
         let Some(carried_op_total_len) =
-            Self::try_resolve_carried_encrypted_op_total_len(carry, plaintext, plaintext_start)?
+            Self::try_resolve_carried_encrypted_op_total_len(carry, plaintext)?
         else {
             return Ok(false);
         };
@@ -2162,13 +2205,12 @@ impl StreamingLogicalLogReader {
         // this scenario can happen when carry contains the prefix, but the op spans over current
         // chunk and then on multiple chunks.
         if carry.len() < carried_op_total_len {
-            let available = plaintext.len().saturating_sub(*plaintext_start);
-            if available == 0 {
+            if plaintext.len() == 0 {
                 return Ok(false);
             }
-            let take = (carried_op_total_len - carry.len()).min(available);
-            carry.extend_from_slice(&plaintext[*plaintext_start..*plaintext_start + take]);
-            *plaintext_start += take;
+            let take = (carried_op_total_len - carry.len()).min(plaintext.len());
+            carry.extend_from_slice(&plaintext[0..take]);
+            *plaintext = &plaintext[take..];
             if carry.len() < carried_op_total_len {
                 return Ok(false);
             }
@@ -2178,7 +2220,7 @@ impl StreamingLogicalLogReader {
         turso_assert!(carry.len() == carried_op_total_len);
         match try_parse_one_op_from_buf(carry, commit_ts)? {
             Some((op, bytes_consumed)) if bytes_consumed == carry.len() => {
-                parsed_ops.push(op);
+                parsed_ops.push_back(op);
                 carry.clear();
                 Ok(true)
             }
@@ -2190,139 +2232,6 @@ impl StreamingLogicalLogReader {
                 "carried encrypted op remained incomplete after reaching computed length".into(),
             )),
         }
-    }
-
-    /// Parse an encrypted payload by reading and decrypting fixed-size plaintext chunks,
-    /// then incrementally parsing ops from the resulting plaintext.
-    /// Encrypted on-disk payload layout is a concatenation of chunk blobs:
-    /// ciphertext(chunk_plain_len + tag_size) | nonce(nonce_size), one blob per chunk.
-    fn parse_encrypted_payload(
-        &mut self,
-        io: &Arc<dyn crate::IO>,
-        op_count: u32,
-        payload_size: usize,
-        commit_ts: u64,
-        running_crc: u32,
-    ) -> Result<PayloadParseResult> {
-        let (nonce_size, tag_size) = {
-            let enc = self
-                .encryption_ctx
-                .as_ref()
-                .expect("encryption_ctx must be set for encrypted payload");
-            (enc.nonce_size(), enc.tag_size())
-        };
-        let salt = self
-            .header
-            .as_ref()
-            .expect("log header must be read before parsing")
-            .salt;
-        let payload_ctx = EncryptedPayloadReadContext {
-            payload_size,
-            op_count,
-            commit_ts,
-            salt,
-            nonce_size,
-            tag_size,
-        };
-        let mut running_crc = running_crc;
-        // carry contains the payload from previous chunk.
-        // it is possible that op might split between two chunks (or even multiple), in that case
-        // we need to keep the previous payload, then decrypt the next chunk. Only when we have the
-        // full payload, we parse it.
-        let mut carry = Vec::with_capacity(self.encrypted_payload_chunk_size);
-        // we allocate some space to keep a vector of parsed ops, we set the 1024 as upper bound
-        // size and extend the vector as required.
-        let mut parsed_ops = Vec::with_capacity((op_count as usize).min(1024));
-        let chunk_count =
-            encrypted_payload_chunk_count(payload_size, self.encrypted_payload_chunk_size);
-
-        for chunk_index in 0..chunk_count {
-            // lets decrypt the log file, chunk by chunk
-            running_crc = match self.read_and_decrypt_encrypted_chunk(
-                io,
-                &payload_ctx,
-                chunk_index,
-                running_crc,
-            )? {
-                EncryptedChunkReadResult::Ok { running_crc } => running_crc,
-                EncryptedChunkReadResult::Eof => return Ok(PayloadParseResult::Eof),
-            };
-
-            let mut plaintext_start = 0usize;
-            let plaintext = self.decrypt_scratch.as_slice();
-
-            turso_assert!(
-                parsed_ops.len() <= op_count as usize,
-                "parsed_ops.len() exceeded declared op_count"
-            );
-            if !carry.is_empty() {
-                if parsed_ops.len() == op_count as usize {
-                    return Err(LimboError::Corrupt(format!(
-                        "encrypted payload has trailing carried bytes after parsing all {op_count} ops"
-                    )));
-                }
-                // carry holds the prefix of an op that was split by the previous chunk boundary.
-                // Try to finish that carried op using bytes from the current decrypted chunk.
-                // If this chunk still does not complete the op, keep it in carry and continue
-                // with the next chunk
-                match Self::try_finish_carried_encrypted_op(
-                    &mut carry,
-                    plaintext,
-                    &mut plaintext_start,
-                    &mut parsed_ops,
-                    op_count,
-                    commit_ts,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(e) => {
-                        return Err(LimboError::Corrupt(format!(
-                            "encrypted carried-op parse error: {e}"
-                        )));
-                    }
-                }
-            }
-            // if we are here, then we have successfully emptied the carry
-            turso_assert!(
-                carry.is_empty(),
-                "carry must be empty before parsing fresh ops from the current decrypted chunk"
-            );
-
-            // we don't have any carry bytes, so lets just parse the plaintext
-            let consumed = Self::parse_decrypted_chunk_ops(
-                plaintext,
-                plaintext_start,
-                &mut parsed_ops,
-                op_count,
-                commit_ts,
-            )?;
-            plaintext_start += consumed;
-            if plaintext_start < plaintext.len() {
-                // IOW we still have some bytes left over, so lets add that to carry so that
-                // in the next iteration it is parsed.
-                // it is safe to add it to carry buffer since we have already asserted that it is
-                // empty
-                carry.extend_from_slice(&plaintext[plaintext_start..]);
-            }
-        }
-
-        // at this point, we must have parsed the full payload
-        if parsed_ops.len() != op_count as usize {
-            return Err(LimboError::Corrupt(format!(
-                "encrypted payload ended after {} parsed ops, expected {op_count}",
-                parsed_ops.len()
-            )));
-        }
-
-        // once we have parsed the full payload, carry must be empty
-        if !carry.is_empty() {
-            return Err(LimboError::Corrupt(format!(
-                "encrypted payload has {} trailing plaintext bytes after parsing all ops",
-                carry.len()
-            )));
-        }
-
-        Ok(PayloadParseResult::Ok(parsed_ops, running_crc))
     }
 
     fn parse_next_record(&mut self, io: &Arc<dyn crate::IO>) -> Result<IOResult<ParsedOp>> {
@@ -2340,15 +2249,10 @@ impl StreamingLogicalLogReader {
             }
         };
 
-        // 2. Parse payload — branches for encrypted vs unencrypted.
+        // 2. Parse payload
         //    Corrupt errors from payload parsing are treated as an invalid frame
         //    (stop scanning, keep previously validated frames).
-        let parsed_op = match if self.encryption_ctx.is_some() {
-            todo!()
-            // self.parse_encrypted_payload(io, op_count, payload_size, commit_ts, running_crc)
-        } else {
-            self.parse_op(io, frame_info.commit_ts, &mut payload_bytes_read)
-        } {
+        let parsed_op = match self.parse_op(io, frame_info.commit_ts, &mut payload_bytes_read) {
             Ok(IOResult::Done(Some(parsed_op))) => parsed_op,
             Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
             Err(LimboError::Corrupt(msg)) => {
@@ -2376,6 +2280,65 @@ impl StreamingLogicalLogReader {
                 header_bytes,
             }
         };
+
+        Ok(IOResult::Done(parsed_op))
+    }
+
+    fn parse_next_encrypted_record(
+        &mut self,
+        io: &Arc<dyn crate::IO>,
+    ) -> Result<IOResult<ParsedOp>> {
+        let (frame_info, header_bytes, record_idx) = match &self.state {
+            StreamingState::ParsingEncryptedRecord {
+                frame_info,
+                header_bytes,
+                record_idx,
+                ..
+            } => (*frame_info, *header_bytes, *record_idx),
+            _ => {
+                return Err(LimboError::InternalError(
+                    "unexpected state in parse_next_record".to_string(),
+                ));
+            }
+        };
+
+        // 2. Parse payload
+        //    Corrupt errors from payload parsing are treated as an invalid frame
+        //    (stop scanning, keep previously validated frames).
+        //TODO extract the error handling to a function/macro.
+        let parsed_op = match self.parse_encrypted_op(io) {
+            Ok(IOResult::Done(Some(parsed_op))) => parsed_op,
+            Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+            Err(LimboError::Corrupt(msg)) => {
+                tracing::warn!("corrupt payload: {msg}");
+                self.last_valid_offset = frame_info.start;
+                self.state = StreamingState::Finished;
+                return_empty!(self);
+            }
+            Ok(IOResult::Done(None)) => return_empty!(self),
+            Err(e) => return Err(e),
+        };
+
+        if (record_idx + 1) < frame_info.op_count as usize {
+            self.increment_record_index()?;
+        } else {
+            let payload_bytes_read = match &self.state {
+                StreamingState::ParsingEncryptedRecord {
+                    payload_bytes_read, ..
+                } => *payload_bytes_read,
+                _ => {
+                    turso_soft_unreachable!("wrong state in parse_next_encrypted_record");
+                    return Err(LimboError::InternalError(
+                        "wrong state in parse_next_encrypted_record".into(),
+                    ));
+                }
+            };
+            self.state = StreamingState::ParsingFrameTrailer {
+                frame_info,
+                payload_bytes_read,
+                header_bytes,
+            };
+        }
 
         Ok(IOResult::Done(parsed_op))
     }
@@ -2461,6 +2424,158 @@ impl StreamingLogicalLogReader {
             }
         }
     }
+
+    // After this, `self.scratch_buffer` will contain exactly the decrypted plaintext.
+    fn parse_encrypted_chunk<'a>(
+        //TODO rename to decrypt_chunk, it doesn't parse anything
+        &'a mut self,
+        io: &Arc<dyn crate::IO>,
+        payload_ctx: &EncryptedPayloadReadContext,
+        chunk_index: usize,
+    ) -> Result<bool> {
+        // first we gotta figure out, how many bytes to read off the disk, its either
+        // `self.encrypted_payload_chunk_size` or the remainder in the last chunk
+        let plaintext_len = encrypted_chunk_plaintext_len(
+            payload_ctx.frame_info.payload_size,
+            chunk_index,
+            self.encrypted_payload_chunk_size,
+        )?;
+        let on_disk_size =
+            encrypted_chunk_blob_size(plaintext_len, payload_ctx.tag_size, payload_ctx.nonce_size)?;
+        let chunk_count = encrypted_payload_chunk_count(
+            payload_ctx.frame_info.payload_size,
+            self.encrypted_payload_chunk_size,
+        );
+        let is_last_chunk = chunk_index + 1 == chunk_count;
+
+        let aad = build_encrypted_chunk_aad(
+            payload_ctx.salt,
+            is_last_chunk.then_some(payload_ctx.frame_info.payload_size as u64),
+            payload_ctx.frame_info.op_count,
+            payload_ctx.frame_info.commit_ts,
+            u32::try_from(chunk_index).map_err(|_| {
+                LimboError::Corrupt("encrypted payload chunk index exceeds u32".to_string())
+            })?,
+        );
+
+        if self.cursor.remaining_bytes() < on_disk_size {
+            return Ok(false);
+        }
+        let Some(blob) = self.cursor.consume_bytes(io, on_disk_size)? else {
+            return Ok(false);
+        };
+
+        let decrypted_plaintext_len = {
+            let decrypt_scratch = &mut self.scratch_buffer;
+            self.running_crc.append(&blob);
+            let ciphertext = &blob[..plaintext_len + payload_ctx.tag_size];
+            let nonce = &blob[plaintext_len + payload_ctx.tag_size..];
+            self.encryption_ctx
+                .as_ref()
+                .expect("encryption context should be set for encrypted logs")
+                .decrypt_chunk_into(ciphertext, nonce, &aad, decrypt_scratch)
+                .map_err(|e| {
+                    LimboError::Corrupt(format!(
+                        "decrypt_chunk failed for chunk {chunk_index}: {e}"
+                    ))
+                })?;
+            decrypt_scratch.len()
+        };
+
+        if decrypted_plaintext_len != plaintext_len {
+            return Err(LimboError::Corrupt(format!(
+                "decrypted chunk length mismatch: expected {plaintext_len}, got {decrypted_plaintext_len}"
+            )));
+        }
+
+        // Borrow split: scratch_buffer (immut) + state's variant fields (mut) are
+        // disjoint fields of self.
+        let mut plaintext: &[u8] = self.scratch_buffer.as_slice();
+
+        let (carry, parsed_ops, payload_bytes_read) = match &mut self.state {
+            StreamingState::ParsingEncryptedRecord {
+                carry,
+                parsed_ops,
+                payload_bytes_read,
+                ..
+            } => (carry, parsed_ops, payload_bytes_read),
+            _ => return Err(LimboError::InternalError("...".into())),
+        };
+
+        let op_count = payload_ctx.frame_info.op_count;
+        let commit_ts = payload_ctx.frame_info.commit_ts;
+
+        // 1. Drain carry if any
+        if !carry.is_empty() {
+            if parsed_ops.len() == op_count as usize {
+                return Err(LimboError::Corrupt(
+                    "trailing carry after all ops parsed".into(),
+                ));
+            }
+            match Self::try_finish_carried_encrypted_op(
+                carry,
+                &mut plaintext,
+                parsed_ops,
+                op_count,
+                commit_ts,
+            )? {
+                true => {} // completed; fall through to parse fresh
+                false => {
+                    // Carry still partial; this chunk fully consumed into carry.
+                    *payload_bytes_read += plaintext_len;
+                    self.increment_chunk_index()?;
+                    return Ok(true);
+                }
+            }
+        }
+
+        debug_assert!(carry.is_empty());
+
+        Self::parse_ops_from_plaintext(&mut plaintext, parsed_ops, op_count, commit_ts)?;
+
+        // stash leftover in carry
+        if !plaintext.is_empty() {
+            carry.extend_from_slice(plaintext);
+        }
+
+        *payload_bytes_read += plaintext_len;
+        self.increment_chunk_index()?;
+        Ok(true)
+    }
+
+    fn increment_chunk_index(&mut self) -> Result<()> {
+        match &mut self.state {
+            StreamingState::ParsingEncryptedRecord { chunk_idx: ci, .. } => {
+                *ci += 1;
+                Ok(())
+            }
+            _ => {
+                turso_soft_unreachable!(
+                    "increment_chunk_index should only be called on ParsingEncryptedRecord"
+                );
+                Err(LimboError::InternalError(
+                    "increment_chunk_index should only be called on ParsingEncryptedRecord".into(),
+                ))
+            }
+        }
+    }
+
+    fn increment_record_index(&mut self) -> Result<()> {
+        match &mut self.state {
+            StreamingState::ParsingEncryptedRecord { record_idx: ri, .. } => {
+                *ri += 1;
+                Ok(())
+            }
+            _ => {
+                turso_soft_unreachable!(
+                    "increment_record_index should only be called on ParsingEncryptedRecord"
+                );
+                Err(LimboError::InternalError(
+                    "increment_record_index should only be called on ParsingEncryptedRecord".into(),
+                ))
+            }
+        }
+    }
 }
 
 mod op {
@@ -2528,9 +2643,7 @@ mod op {
 
 /// Metadata shared by every encrypted chunk in the current frame.
 struct EncryptedPayloadReadContext {
-    payload_size: usize,
-    op_count: u32,
-    commit_ts: u64,
+    frame_info: FrameInfo,
     salt: u64,
     nonce_size: usize,
     tag_size: usize,
@@ -2559,7 +2672,8 @@ enum EncryptedChunkReadResult {
     Eof,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) enum ParsedOp {
     UpsertTable {
         table_id: MVTableId,
