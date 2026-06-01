@@ -6075,9 +6075,6 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                                     // staged to pager page-1 during checkpoint.
                                     self.global_header.write().replace(header);
                                 }
-                                StreamingResult::Eof => {
-                                    unreachable!("next_frame does not return EOF records");
-                                }
                             }
                         }
                         NextResult::Done => {

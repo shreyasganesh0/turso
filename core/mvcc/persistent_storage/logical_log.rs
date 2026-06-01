@@ -1088,7 +1088,6 @@ pub enum StreamingResult {
         header: DatabaseHeader,
         commit_ts: u64,
     },
-    Eof,
 }
 
 #[derive(Debug)]
@@ -1909,7 +1908,6 @@ impl StreamingLogicalLogReader {
         }
     }
 
-    //TODO rename this to position_after_frame_header
     fn position_reader_after_frame_header(
         &mut self,
         frame_info: FrameInfo,
@@ -2337,7 +2335,6 @@ impl StreamingLogicalLogReader {
         Ok(IOResult::Done(parsed_op))
     }
 
-    //TODO this does not go on StreamingLogicalLogReader
     pub(crate) fn parsed_op_to_streaming(
         parsed_op: ParsedOp,
         get_index_info: &mut impl FnMut(MVTableId, IndexOpKind) -> Result<Arc<IndexInfo>>,
