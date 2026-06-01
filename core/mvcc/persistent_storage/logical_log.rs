@@ -2681,20 +2681,6 @@ struct EncryptedPayloadReadContext {
     tag_size: usize,
 }
 
-/// Result of parsing just the payload portion of a transaction frame.
-/// Used by `parse_encrypted_payload` and `parse_streaming_payload` to communicate
-/// back to `next_frame` without duplicating control flow.
-///
-/// Corruption is signalled via `Err(LimboError::Corrupt(...))`, not a variant here.
-/// The caller (`next_frame`) catches those errors and treats them as an invalid
-/// frame (stop scanning, keep previously validated frames) — same as EOF for the
-/// caller, but with `last_valid_offset` set to the start of the invalid frame.
-enum PayloadParseResult {
-    /// Successfully parsed ops and updated running CRC.
-    Ok(Vec<ParsedOp>, u32),
-    /// Not enough bytes to complete the payload.
-    Eof,
-}
 
 /// Result of reading and decrypting one encrypted chunk into `decrypt_scratch`.
 /// Corruption (decryption failure, length mismatch) is returned as
