@@ -52,14 +52,15 @@ use tracing::instrument;
 use tracing::Level;
 
 pub mod checkpoint_state_machine;
+use super::persistent_storage::logical_log::{
+    HeaderReadResult, IndexOpKind, ParsedOp, StreamingResult, LOG_HDR_SIZE,
+};
+use crate::mvcc::persistent_storage;
+use crate::mvcc::persistent_storage::logical_log::reader::FrameIterator;
 pub use checkpoint_state_machine::{
     sqlite_schema_btree_identity, CheckpointState, CheckpointStateMachine,
 };
-
-use super::persistent_storage::logical_log::{
-    FrameIterator, HeaderReadResult, IndexOpKind, ParsedOp, StreamingLogicalLogReader,
-    StreamingResult, LOG_HDR_SIZE,
-};
+use persistent_storage::logical_log::reader::StreamingLogicalLogReader;
 
 #[cfg(test)]
 pub mod hermitage_tests;
