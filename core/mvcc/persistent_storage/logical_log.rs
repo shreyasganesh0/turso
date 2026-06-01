@@ -216,6 +216,7 @@
 
 use crate::alloc::VecDeque;
 use crate::io::FileSyncType;
+use crate::mvcc::persistent_storage::logical_log::crc::RunningCrc;
 use crate::mvcc::persistent_storage::logical_log::op::{OpFlags, OpHeader};
 use crate::mvcc::persistent_storage::logical_log::StreamingState::Finished;
 use crate::storage::encryption::EncryptionContext;
@@ -1123,7 +1124,10 @@ enum StreamingState {
     },
     /// We have finished parsing a frame, and a new FrameIterator
     /// needs to be retrieved from [StreamingLogicalLogReader].
-    FinishedFrame,
+    FinishedFrame {
+        frame_info: FrameInfo,
+        header_bytes: [u8; TX_HEADER_SIZE],
+    },
     /// The complete logical log has been parsed
     Finished,
 }
@@ -1137,7 +1141,7 @@ struct FrameInfo {
 }
 
 mod crc {
-    #[derive(Default)]
+    #[derive(Default, Clone)]
     pub struct RunningCrc {
         in_progress: u32,
         last_valid_frame: u32,
@@ -1441,6 +1445,12 @@ mod cursor {
         pub fn position(&self) -> usize {
             self.file_offset - self.bytes_left_to_read_in_buffer()
         }
+
+        pub fn seek_to(&mut self, offset: usize) {
+            self.file_offset = offset;
+            self.bytes.write().clear();
+            self.buffer_offset = 0;
+        }
     }
 }
 
@@ -1475,11 +1485,17 @@ macro_rules! return_empty {
 pub struct FrameIterator<'a> {
     reader: &'a mut StreamingLogicalLogReader,
     commit_ts: u64,
+    start_of_records: ReaderSnapshot,
 }
 
 impl<'a> FrameIterator<'a> {
-    fn new(reader: &'a mut StreamingLogicalLogReader, commit_ts: u64) -> Self {
-        Self { reader, commit_ts }
+    fn new(reader: &'a mut StreamingLogicalLogReader, commit_ts: u64) -> Result<Self> {
+        let start_of_frame = reader.snapshot()?;
+        Ok(Self {
+            reader,
+            commit_ts,
+            start_of_records: start_of_frame,
+        })
     }
 
     pub(crate) fn commit_ts(&self) -> u64 {
@@ -1503,7 +1519,7 @@ impl<'a> FrameIterator<'a> {
                 StreamingState::ParsingFrameTrailer { .. } => {
                     return_if_io!(self.reader.parse_frame_trailer(io));
                 }
-                StreamingState::FinishedFrame => return Ok(IOResult::Done(None)),
+                StreamingState::FinishedFrame { .. } => return Ok(IOResult::Done(None)),
                 // if we reach Finished (and not FinishedFrame) while iterating a frame,
                 // it's always because the reader aborted early on a corrupted log.
                 StreamingState::Finished => {
@@ -1518,28 +1534,9 @@ impl<'a> FrameIterator<'a> {
         }
     }
 
+    //TODO make non fallible
     pub fn reset(&mut self) -> Result<()> {
-        let (frame_info, header_bytes) = match self.reader.state {
-            StreamingState::ParsingRecord {
-                frame_info,
-                header_bytes,
-                ..
-            }
-            | StreamingState::ParsingEncryptedRecord {
-                frame_info,
-                header_bytes,
-                ..
-            } => (frame_info, header_bytes),
-            _ => {
-                return Err(LimboError::InternalError(format!(
-                    "cannot reset frame iterator from state {:?}",
-                    self.reader.state
-                )))
-            }
-        };
-
-        self.reader
-            .position_reader_after_header(frame_info, header_bytes);
+        self.reader.rollback_to(&self.start_of_records);
 
         Ok(())
     }
@@ -1878,7 +1875,7 @@ impl StreamingLogicalLogReader {
     ) -> Result<IOResult<Option<FrameIterator<'_>>>> {
         loop {
             match self.state {
-                StreamingState::FinishedFrame => {
+                StreamingState::FinishedFrame { .. } => {
                     self.state = StreamingState::ParsingFrameHeader;
                 }
                 StreamingState::ParsingFrameHeader => {
@@ -1904,7 +1901,7 @@ impl StreamingLogicalLogReader {
                         return Ok(IOResult::Done(Some(FrameIterator::new(
                             self,
                             frame_info.commit_ts,
-                        ))));
+                        )?)));
                     }
                 }
                 StreamingState::ParsingFrameTrailer { .. } => {
@@ -1915,7 +1912,8 @@ impl StreamingLogicalLogReader {
         }
     }
 
-    fn position_reader_after_header(
+    //TODO rename this to position_after_frame_header
+    fn position_reader_after_frame_header(
         &mut self,
         frame_info: FrameInfo,
         header_bytes: [u8; TX_HEADER_SIZE],
@@ -2022,18 +2020,18 @@ impl StreamingLogicalLogReader {
         // Chained CRC: seed from running_crc (derived from salt, or previous frame's CRC)
         self.running_crc.append(&header_bytes);
 
-        self.position_reader_after_header(frame_info, header_bytes);
+        self.position_reader_after_frame_header(frame_info, header_bytes);
 
         Ok(())
     }
 
     fn parse_frame_trailer(&mut self, io: &Arc<dyn crate::IO>) -> Result<IOResult<()>> {
-        let (frame_info, payload_bytes_read) = match &self.state {
+        let (frame_info, payload_bytes_read, header_bytes) = match &self.state {
             StreamingState::ParsingFrameTrailer {
                 frame_info,
                 payload_bytes_read,
-                ..
-            } => (*frame_info, *payload_bytes_read),
+                header_bytes,
+            } => (*frame_info, *payload_bytes_read, *header_bytes),
             _ => {
                 return Err(LimboError::InternalError(
                     "unexpected state in parse_next_record".to_string(),
@@ -2080,7 +2078,10 @@ impl StreamingLogicalLogReader {
 
         self.last_valid_offset = self.cursor.position();
         self.running_crc.commit();
-        self.state = StreamingState::FinishedFrame;
+        self.state = StreamingState::FinishedFrame {
+            frame_info,
+            header_bytes,
+        };
         Ok(IOResult::Done(()))
     }
 
@@ -2339,8 +2340,8 @@ impl StreamingLogicalLogReader {
         Ok(IOResult::Done(parsed_op))
     }
 
+    //TODO this does not go on StreamingLogicalLogReader
     pub(crate) fn parsed_op_to_streaming(
-        &self,
         parsed_op: ParsedOp,
         get_index_info: &mut impl FnMut(MVTableId, IndexOpKind) -> Result<Arc<IndexInfo>>,
     ) -> Result<StreamingResult> {
@@ -2419,6 +2420,40 @@ impl StreamingLogicalLogReader {
                 Ok(StreamingResult::UpdateHeader { header, commit_ts })
             }
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<ReaderSnapshot> {
+        let (frame_info, header_bytes) = match self.state {
+            StreamingState::ParsingRecord {
+                frame_info,
+                header_bytes,
+                ..
+            }
+            | StreamingState::ParsingEncryptedRecord {
+                frame_info,
+                header_bytes,
+                ..
+            } => (frame_info, header_bytes),
+            _ => {
+                return Err(LimboError::InternalError(format!(
+                    "cannot create frame iterator from reader in state {:?}",
+                    self.state
+                )))
+            }
+        };
+
+        Ok(ReaderSnapshot {
+            running_crc: self.running_crc.clone(),
+            cursor_pos: self.cursor.position(),
+            frame_info,
+            header_bytes,
+        })
+    }
+
+    pub(crate) fn rollback_to(&mut self, snapshot: &ReaderSnapshot) {
+        self.cursor.seek_to(snapshot.cursor_pos);
+        self.running_crc = snapshot.running_crc.clone();
+        self.position_reader_after_frame_header(snapshot.frame_info, snapshot.header_bytes);
     }
 
     // After this, `self.scratch_buffer` will contain exactly the decrypted plaintext.
@@ -2572,6 +2607,13 @@ impl StreamingLogicalLogReader {
             }
         }
     }
+}
+
+pub struct ReaderSnapshot {
+    running_crc: RunningCrc,
+    cursor_pos: usize,
+    frame_info: FrameInfo,
+    header_bytes: [u8; TX_HEADER_SIZE],
 }
 
 mod op {
@@ -4871,15 +4913,12 @@ mod tests {
             .map_err(|e| format!("failed to read fuzz log header: {e}"))?;
         let mut frames = Vec::new();
         let mut tx_index = 0usize;
-        loop {
-            match reader
-                .next_frame_sync(io)
-                .map_err(|e| format!("failed to parse fuzz frame {tx_index}: {e}"))?
-            {
-                Some(ops) => frames.push(ops),
-                None => break,
-            }
-            tx_index += 1;
+        while let Some(ops) = reader
+            .next_frame_sync(io)
+            .map_err(|e| format!("failed to parse fuzz frame {tx_index}: {e}"))?
+        {
+            frames.push(ops);
+            tx_index += 1
         }
         Ok(frames)
     }
