@@ -2470,7 +2470,6 @@ mod cursor {
             let buffer = self.bytes.read();
             let start = self.buffer_offset;
             let end = start + amount;
-            //TODO see if we can skip the cloning by returning some sort of read-lock borrow guard
             let bytes = buffer[start..end].to_vec();
             if should_advance {
                 self.buffer_offset = end;
