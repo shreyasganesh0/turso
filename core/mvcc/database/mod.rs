@@ -5729,7 +5729,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                     Ok(index_info)
                 };
 
-                frame_iter.reset()?;
+                frame_iter.reset();
                 loop {
                     match next_record_sync(&mut frame_iter, &pager.io)? {
                         NextResult::Record(parsed_op) => {

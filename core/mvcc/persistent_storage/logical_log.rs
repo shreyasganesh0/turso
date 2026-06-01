@@ -1534,11 +1534,8 @@ impl<'a> FrameIterator<'a> {
         }
     }
 
-    //TODO make non fallible
-    pub fn reset(&mut self) -> Result<()> {
+    pub fn reset(&mut self) {
         self.reader.rollback_to(&self.start_of_records);
-
-        Ok(())
     }
 }
 
