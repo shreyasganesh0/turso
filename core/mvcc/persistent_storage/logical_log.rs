@@ -1113,6 +1113,24 @@ pub(in crate::mvcc) mod reader {
         }};
     }
 
+    /// unwraps the [ParsedOp] from `self.parsed_*_op`, handling IO and corrupted frames.
+    macro_rules! unwrap_parsed_op_or_return {
+        ($self:ident, $frame_info:expr, $expr:expr) => {
+            match $expr {
+                Ok(IOResult::Done(Some(op))) => op,
+                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+                Err(LimboError::Corrupt(msg)) => {
+                    tracing::warn!("corrupt payload: {msg}");
+                    $self.last_valid_offset = $frame_info.start;
+                    $self.state = StreamingState::Finished;
+                    return_empty!($self);
+                }
+                Ok(IOResult::Done(None)) => return_empty!($self),
+                Err(e) => return Err(e),
+            }
+        };
+    }
+
     #[derive(Debug)]
     enum StreamingState {
         /// We are positioned at the start of a transaction frame. This state parses frame metadata.
@@ -1915,18 +1933,11 @@ pub(in crate::mvcc) mod reader {
             // 2. Parse payload
             //    Corrupt errors from payload parsing are treated as an invalid frame
             //    (stop scanning, keep previously validated frames).
-            let parsed_op = match self.parse_op(io, frame_info.commit_ts, &mut payload_bytes_read) {
-                Ok(IOResult::Done(Some(parsed_op))) => parsed_op,
-                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
-                Err(LimboError::Corrupt(msg)) => {
-                    tracing::warn!("corrupt payload: {msg}");
-                    self.last_valid_offset = frame_info.start;
-                    self.state = StreamingState::Finished;
-                    return_empty!(self);
-                }
-                Ok(IOResult::Done(None)) => return_empty!(self),
-                Err(e) => return Err(e),
-            };
+            let parsed_op = unwrap_parsed_op_or_return!(
+                self,
+                frame_info,
+                self.parse_op(io, frame_info.commit_ts, &mut payload_bytes_read)
+            );
 
             let next_record_idx = record_idx + 1;
             self.state = if next_record_idx < frame_info.op_count as usize {
@@ -1959,6 +1970,7 @@ pub(in crate::mvcc) mod reader {
                     ..
                 } => (*frame_info, *header_bytes, *record_idx),
                 _ => {
+                    turso_soft_unreachable!("wrong state in parse_next_record");
                     return Err(LimboError::InternalError(
                         "unexpected state in parse_next_record".to_string(),
                     ));
@@ -1968,19 +1980,8 @@ pub(in crate::mvcc) mod reader {
             // 2. Parse payload
             //    Corrupt errors from payload parsing are treated as an invalid frame
             //    (stop scanning, keep previously validated frames).
-            //TODO extract the error handling to a function/macro.
-            let parsed_op = match self.parse_encrypted_op(io) {
-                Ok(IOResult::Done(Some(parsed_op))) => parsed_op,
-                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
-                Err(LimboError::Corrupt(msg)) => {
-                    tracing::warn!("corrupt payload: {msg}");
-                    self.last_valid_offset = frame_info.start;
-                    self.state = StreamingState::Finished;
-                    return_empty!(self);
-                }
-                Ok(IOResult::Done(None)) => return_empty!(self),
-                Err(e) => return Err(e),
-            };
+            let parsed_op =
+                unwrap_parsed_op_or_return!(self, frame_info, self.parse_encrypted_op(io));
 
             if (record_idx + 1) < frame_info.op_count as usize {
                 self.increment_record_index()?;
@@ -2122,9 +2123,10 @@ pub(in crate::mvcc) mod reader {
             self.position_reader_after_frame_header(snapshot.frame_info, snapshot.header_bytes);
         }
 
-        // After this, `self.scratch_buffer` will contain exactly the decrypted plaintext.
+        /// Parses the ops from an encrypted chunk and appends them to `self.parsed_ops`. The suffix
+        /// of the decrypted chunk that could not be used to parse a [ParsedOp] will be stored in
+        /// `carry`.
         fn parse_encrypted_chunk(
-            //TODO rename to decrypt_chunk, it doesn't parse anything
             &mut self,
             io: &Arc<dyn crate::IO>,
             payload_ctx: &EncryptedPayloadReadContext,
@@ -2199,7 +2201,13 @@ pub(in crate::mvcc) mod reader {
                     payload_bytes_read,
                     ..
                 } => (carry, parsed_ops, payload_bytes_read),
-                _ => return Err(LimboError::InternalError("...".into())),
+                _ => {
+                    turso_soft_unreachable!("invalid state in parse_encrypted_chunk");
+                    return Err(LimboError::InternalError(format!(
+                        "invalid state {:?} in parse_encrypted_chunk",
+                        self.state
+                    )));
+                }
             };
 
             let op_count = payload_ctx.frame_info.op_count;
